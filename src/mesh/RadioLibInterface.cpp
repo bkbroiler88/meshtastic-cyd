@@ -2,6 +2,7 @@
 #include "MeshTypes.h"
 #include "NodeDB.h"
 #include "PowerMon.h"
+#include "RadioTuning.h"
 #include "RadioTxHook.h"
 #include "SPILock.h"
 #include "Throttle.h"
@@ -75,7 +76,11 @@ uint32_t RadioLibInterface::tcxoStartupDelayUs()
         LOG_WARN("Ignore Lora.DIO3_TCXO_DELAY_US %d, use %u us", portduino_config.dio3_tcxo_delay_us,
                  (unsigned)TCXO_STARTUP_DELAY_US);
 #endif
+#ifdef RADIO_TUNING_MENU
+    return radiotune::tcxoDelayUs(); // LoRa Actions > Radio Tuning > TCXO Start-up
+#else
     return TCXO_STARTUP_DELAY_US;
+#endif
 }
 
 #ifdef ARCH_ESP32
@@ -503,6 +508,12 @@ void RadioLibInterface::deliverPendingIrqFromPoll(PendingISR cause)
 
 void RadioLibInterface::onNotify(uint32_t notification)
 {
+#ifdef SPECTRUM_ANALYZER
+    // The analyzer owns the chip: drop radio events and let queued packets wait. spectrumEnd()
+    // re-arms the transmit delay, so nothing is lost by ignoring TRANSMIT_DELAY_COMPLETED here.
+    if (spectrumPaused)
+        return;
+#endif
     // Frames the readout task captured whose ISR_RX a later notification overwrote. Deliver them, and re-arm as ISR_RX
     // would unless this thread has moved the radio on.
     if (notification != ISR_RX && deliverCapturedFrames() && isReceiving)
@@ -756,6 +767,11 @@ bool RadioLibInterface::removePendingTXPacket(NodeNum from, PacketId id, uint32_
 
 meshtastic_MeshPacket *RadioLibInterface::handleTransmitInterrupt()
 {
+#ifdef RADIO_TUNING_MENU
+    // PA_RAMP_ERR latches here if the chip's PA failed to ramp
+    if (sendingPacket)
+        captureChipDiag("tx-done", radiotune::SnapKind::TxDone);
+#endif
     // Null if we forced the device into standby, which already completed the send.
     meshtastic_MeshPacket *sent = detachSentPacket();
     powerMon->clearState(meshtastic_PowerMon_State_Lora_TXOn); // But our transmitter is definitely off now
@@ -1146,8 +1162,23 @@ void RadioLibInterface::checkStaleRxFlags()
     }
 }
 
+#ifdef SPECTRUM_ANALYZER
+void RadioLibInterface::spectrumEnd()
+{
+    if (!spectrumPaused)
+        return;
+    spectrumPaused = false;
+    reconfigure();      // SF/BW/sync word/frequency/power back to the mesh config, RX re-armed
+    setTransmitDelay(); // release whatever queued up while the analyzer had the radio
+}
+#endif
+
 void RadioLibInterface::periodicRadioMaintenance()
 {
+#ifdef SPECTRUM_ANALYZER
+    if (spectrumPaused)
+        return;
+#endif
     // Every startReceive() call site is event-driven (RX/TX ISR, the CAD-busy branch, reconfigure), and a
     // radio left with RX off can no longer raise an RX interrupt - on a node with nothing to transmit
     // nothing would ever re-arm it. This periodic tick is that retry; maybeRecoverChipStateLoss() throttles.
@@ -1164,7 +1195,22 @@ void RadioLibInterface::periodicRadioMaintenance()
 
     // A radio that is still decoding packets has gain that isn't stuck
     const bool hearing = lastRxGoodMs && Throttle::isWithinTimespanMs(lastRxGoodMs, AGC_IDLE_RESET_MS);
-    if (hearing && lastAgcResetMs && Throttle::isWithinTimespanMs(lastAgcResetMs, AGC_FORCED_RESET_MS))
+    const bool forcedDue = !lastAgcResetMs || !Throttle::isWithinTimespanMs(lastAgcResetMs, AGC_FORCED_RESET_MS);
+    bool skip = hearing && !forcedDue;
+#ifdef RADIO_TUNING_MENU
+    // LoRa Actions > Radio Tuning > AGC Reset
+    switch (radiotune::agcMode()) {
+    case radiotune::AgcMode::EveryMinute:
+        skip = false; // every maintenance tick, as 2.8.1 did
+        break;
+    case radiotune::AgcMode::DailyOnly:
+        skip = !forcedDue;
+        break;
+    case radiotune::AgcMode::WhenIdle:
+        break;
+    }
+#endif
+    if (skip)
         return;
     // resetAGC() is a sequence end to end - warm sleep, RC standby, CALIBRATE_ALL, the re-applied settings and
     // the startReceive() that resumes - and the chip is not readable for any of it. Its own mid-packet bail is a
@@ -1204,8 +1250,14 @@ bool RadioLibInterface::maybeRecoverChipStateLoss()
     RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
     LOG_ERROR("Radio chip state lost mid-operation, re-init");
     RadioSequence seq(this); // begin() and the chip setup behind it must not be split by a readout
+#ifdef RADIO_TUNING_MENU
+    captureChipDiag("pre-reinit");
+#endif
     bool recovered = recoverChipStateLoss();
     LOG_INFO("Radio re-init %s", recovered ? "succeeded" : "failed");
+#ifdef RADIO_TUNING_MENU
+    captureChipDiag("post-reinit");
+#endif
     return recovered;
 }
 

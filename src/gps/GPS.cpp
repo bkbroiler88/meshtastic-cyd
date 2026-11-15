@@ -2089,6 +2089,80 @@ GnssModel_t GPS::getProbeResponse(unsigned long timeout, const std::vector<ChipI
     return GNSS_MODEL_UNKNOWN; // Return unknown on timeout
 }
 
+#if defined(ARCH_ESP32)
+/// A receiver we cannot transmit to: no TX wire, or TX given up to another peripheral. It
+/// cannot be probed or configured, so listen at each baud until framed NMEA arrives and
+/// parse it as generic NMEA (the caller sets GNSS_MODEL_GENERIC_NMEA).
+static void beginRxOnlyNmea(HardwareSerial *ser, int8_t rxPin)
+{
+    // We cannot ask the receiver to change baud, but we CAN listen at each rate and
+    // see which one produces framed sentences - sawNmeaSentenceAtBaud() is passive,
+    // it only watches for "$...,". Without this the hardcoded GPS_BAUDRATE is a
+    // guess, and a module streaming at 38400 looks identical to one that is not
+    // wired at all: both yield zero valid sentences forever.
+    static const uint32_t kRxOnlyBauds[] = {GPS_BAUDRATE, 9600, 38400, 115200, 57600, 19200, 4800};
+    uint32_t chosenBaud = 0;
+    uint32_t bytesAtChosen = 0;
+    uint32_t bytesSeenTotal = 0;
+
+    for (uint32_t baud : kRxOnlyBauds) {
+        // end() before re-begin: reconfiguring a live UART in place leaves the
+        // driver holding the old pin matrix and ring buffer, so later rates in this
+        // loop would read whatever the first one left behind.
+        ser->end();
+        ser->begin(baud, SERIAL_8N1, rxPin, -1);
+        delay(50); // let the line settle before counting
+
+        // Count and frame in ONE pass. sawNmeaSentenceAtBaud() consumes what it
+        // reads, so asking available() afterwards reports the drained buffer, not
+        // what arrived - that reads as "zero bytes" whether the receiver is silent
+        // or streaming perfectly, which is exactly the wrong thing to be sure about.
+        uint32_t bytes = 0;
+        bool sawDollar = false, sawComma = false, framed = false;
+        const uint32_t deadline = millis() + 1200;
+        while (!framed && (int32_t)(millis() - deadline) < 0) {
+            while (ser->available()) {
+                const char c = static_cast<char>(ser->read());
+                bytes++;
+                if (c == '$') {
+                    sawDollar = true;
+                    sawComma = false;
+                } else if (c == ',') {
+                    sawComma = true;
+                } else if (c == '\n' || c == '\r') {
+                    if (sawDollar && sawComma) {
+                        framed = true;
+                        break;
+                    }
+                    sawDollar = sawComma = false;
+                }
+            }
+        }
+
+        bytesSeenTotal += bytes;
+        LOG_DEBUG_GPS("GPS baud probe %u: %u bytes, framed=%d", (unsigned)baud, (unsigned)bytes, (int)framed);
+        if (framed) {
+            chosenBaud = baud;
+            bytesAtChosen = bytes;
+            break;
+        }
+    }
+
+    ser->end();
+    if (chosenBaud) {
+        ser->begin(chosenBaud, SERIAL_8N1, rxPin, -1);
+        LOG_INFO("GPS is RX-only: generic NMEA at %u baud on GPIO%d (%u bytes)", (unsigned)chosenBaud,
+                 rxPin, (unsigned)bytesAtChosen);
+    } else {
+        ser->begin(GPS_BAUDRATE, SERIAL_8N1, rxPin, -1);
+        LOG_WARN("GPS is RX-only: no NMEA at any baud on GPIO%d; %u bytes total across all rates. "
+                 "Nonzero means the line is live but framing is wrong; zero means nothing reaches "
+                 "the pin. Falling back to %d",
+                 rxPin, (unsigned)bytesSeenTotal, GPS_BAUDRATE);
+    }
+}
+#endif
+
 std::unique_ptr<GPS> GPS::createGps()
 {
     int8_t _rx_gpio = config.position.rx_gpio;
@@ -2199,7 +2273,74 @@ std::unique_ptr<GPS> GPS::createGps()
 
 //  ESP32 has a special set of parameters vs other arduino ports
 #if defined(ARCH_ESP32)
-        _serial_gps->begin(GPS_BAUDRATE, SERIAL_8N1, new_gps->rx_gpio, new_gps->tx_gpio);
+#if defined(GPS_SHARES_UART0)
+        // This board can wire the GPS to GPIO3/GPIO1, which UART0 (the USB serial console)
+        // also owns. Two UART peripherals on the same pin fight: 9600-baud GPS start bits
+        // look like a break condition to UART0 at 115200 and reset the ESP32.
+        //
+        // Decide at RUNTIME, not compile time. config.position.rx_gpio/tx_gpio are settable
+        // from the phone app and the CLI and OVERRIDE GPS_RX_PIN/GPS_TX_PIN (see
+        // createGps() above), so the same firmware may or may not land on a UART0 pin.
+        // Only split the UARTs when we actually collide - otherwise we would surrender the
+        // serial console for nothing.
+        constexpr int8_t kUart0RxPin = 3; // ESP32 UART0 RX (USB serial console)
+        constexpr int8_t kUart0TxPin = 1; // ESP32 UART0 TX
+        // Symmetric on purpose. Swapping rx_gpio/tx_gpio from the app is a natural thing to
+        // try when a receiver looks dead, and an asymmetric test (rx==3 || tx==1) misses
+        // rx_gpio=1: the GPS UART then takes GPIO1 - UART0's TRANSMIT pin - and the debug
+        // log goes silent, which looks like a hung board rather than a pin conflict.
+        const bool gpsOnUart0 = (new_gps->rx_gpio == kUart0RxPin || new_gps->rx_gpio == kUart0TxPin ||
+                                 new_gps->tx_gpio == kUart0RxPin || new_gps->tx_gpio == kUart0TxPin);
+        if (gpsOnUart0) {
+            // Each UART gives up the pin the other needs:
+            //   UART0 keeps TX on GPIO1 so debug logging still works, RX detached (-1)
+            //   GPS keeps its RX pin for NMEA, TX detached (-1) so it cannot displace UART0_TX
+            // Cost while split: we cannot transmit to the receiver, so no autobaud and no
+            // runtime reconfiguration - it must already emit NMEA at GPS_BAUDRATE.
+            // end() first. Passing rxPin = -1 to begin() does NOT detach a pin - the core
+            // reads it as "keep whatever is configured":
+            //   HardwareSerial.cpp: rxPin = rxPin < 0 ? _rxPin : rxPin;
+            // SerialConsole has already done Port.begin(SERIAL_BAUD) on UART0 with default
+            // pins by this point, so GPIO3 is firmly attached and a begin(-1) leaves it
+            // that way. UART2 then loses the pin and reads zero bytes forever, at every
+            // baud, however the receiver is wired - with nothing in any log to say why.
+            // HardwareSerial::end() calls uartEnd(), which detaches all pins and deletes
+            // the driver; the begin() after it re-creates UART0 as transmit-only.
+            Serial.end();
+            Serial.begin(115200, SERIAL_8N1, -1, kUart0TxPin);
+            LOG_INFO("GPS on GPIO%d collides with UART0: released UART0 RX, GPS is RX-only. "
+                     "Serial log still works but the serial CLI will not",
+                     new_gps->rx_gpio);
+            // Probing is a conversation: every detection step writes a command ($PDTINFO,
+            // $PCAS06, UBX CFG frames...) and waits for a reply. With TX detached nothing
+            // is ever sent, every probe times out, and setup() loops forever on
+            // "No GNSS Module" - the receiver is talking but is never identified.
+            //
+            // GENERIC_NMEA is the existing escape hatch for exactly this shape of source
+            // (it is what gpsd uses): skip chip-specific probe and init, and just parse
+            // the NMEA that arrives.
+            new_gps->gnssModel = GNSS_MODEL_GENERIC_NMEA;
+
+            beginRxOnlyNmea(_serial_gps, new_gps->rx_gpio);
+        } else {
+            // tx_gpio == 0 means "unset", not "GPIO0" - and GPIO0 is the boot button on
+            // this board, so hand the UART -1 rather than letting it drive that pin.
+            const int8_t txPin = new_gps->tx_gpio > 0 ? new_gps->tx_gpio : -1;
+            LOG_INFO("GPS on GPIO%d clear of UART0; serial console left intact", new_gps->rx_gpio);
+            _serial_gps->begin(GPS_BAUDRATE, SERIAL_8N1, new_gps->rx_gpio, txPin);
+        }
+#else
+        // tx_gpio is uint32_t, so a variant's GPS_TX_PIN -1 arrives as 0xFFFFFFFF: compare signed.
+        if ((int32_t)new_gps->tx_gpio <= 0) {
+            // RX-only wiring (tx -1 or unset): probing writes commands and waits for replies,
+            // which never come, so setup() would loop on "No GNSS Module" while the receiver
+            // streams perfectly good NMEA. Listen instead.
+            new_gps->gnssModel = GNSS_MODEL_GENERIC_NMEA;
+            beginRxOnlyNmea(_serial_gps, new_gps->rx_gpio);
+        } else {
+            _serial_gps->begin(GPS_BAUDRATE, SERIAL_8N1, new_gps->rx_gpio, new_gps->tx_gpio);
+        }
+#endif
 #elif defined(ARCH_RP2040)
         _serial_gps->setPinout(new_gps->tx_gpio, new_gps->rx_gpio);
         _serial_gps->setFIFOSize(256);

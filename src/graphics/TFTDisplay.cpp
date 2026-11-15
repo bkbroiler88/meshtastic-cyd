@@ -1,7 +1,36 @@
 #include "configuration.h"
+#ifdef ARCH_ESP32
+#include <Preferences.h>
+#endif
 #include "main.h"
 #include "memory/MemAudit.h"
 #if USE_TFTDISPLAY
+
+namespace graphics
+{
+// Rows owned by a direct drawer; the blit skips them. See tftReserveDirectRows().
+static int16_t s_directRowStart = 0;
+static int16_t s_directRowEnd = 0;
+static inline bool rowIsReserved(int32_t y)
+{
+    return s_directRowEnd > s_directRowStart && y >= s_directRowStart && y < s_directRowEnd;
+}
+// Reserved rows are skipped but still recorded in buffer_back as though they were pushed, so
+// on release they would look unchanged and keep showing whatever the direct drawer left
+// there. One forced repaint hands them back.
+static bool s_directReleased = false;
+static inline bool consumeDirectRelease()
+{
+    const bool was = s_directReleased;
+    s_directReleased = false;
+    return was;
+}
+// The reservation is a lease, refreshed on every frame its owner draws. If the owner stops
+// drawing - the user moved to another frame - it lapses by itself and those rows go back to
+// being painted normally. Without that, leaving the map frame would leave a dead band.
+static uint32_t s_directExpiry = 0;
+static void expireDirectRows(); // defined with the rest of the direct-draw surface below
+} // namespace graphics
 
 #if ARCH_PORTDUINO
 #include "platform/portduino/PortduinoGlue.h"
@@ -17,6 +46,33 @@
 extern SX1509 gpioExtender;
 #endif
 
+// Default orientation for panels without an explicit case below; variants may override.
+#ifndef TFT_ROTATION
+#define TFT_ROTATION 3
+#endif
+
+#ifdef SCREEN_ROTATE_RUNTIME
+#include "NodeDB.h"
+
+// A variant opting into runtime rotation should give both panel values; fall back to the
+// usual 0/1 pair so enabling the flag alone cannot fail to build.
+#ifndef TFT_ROTATION_PORTRAIT
+#define TFT_ROTATION_PORTRAIT 0
+#endif
+#ifndef TFT_ROTATION_LANDSCAPE
+#define TFT_ROTATION_LANDSCAPE 1
+#endif
+
+// Runtime orientation (see the variant's variant.h for why flip_screen carries this).
+// The panel rotation and the UI canvas geometry are set in two different places - the
+// constructor and init() - and must agree, so both read this one function rather than
+// testing the config field twice. Safe to call from the constructor: Screen.cpp already
+// reads config.display.displaymode where TFTDisplay is built, so config is loaded by then.
+static inline bool tftRuntimeLandscape()
+{
+    return config.display.flip_screen;
+}
+#endif // SCREEN_ROTATE_RUNTIME
 #ifdef TFT_MESH_OVERRIDE
 uint16_t TFT_MESH = TFT_MESH_OVERRIDE;
 #else
@@ -636,7 +692,9 @@ class LGFX : public lgfx::LGFX_Device
     lgfx::Bus_SPI _bus_instance;
     lgfx::Light_PWM _light_instance;
 #if HAS_TOUCHSCREEN
-#if defined(T_WATCH_S3) || defined(ELECROW)
+#if defined(USE_XPT2046)
+    lgfx::Touch_XPT2046 _touch_instance;
+#elif defined(T_WATCH_S3) || defined(ELECROW)
     lgfx::Touch_FT5x06 _touch_instance;
 #elif defined(HELTEC_V4_TFT) || defined(HELTEC_V4_R8_TFT)
     lgfx::TOUCH_CHSC6X _touch_instance;
@@ -738,6 +796,39 @@ class LGFX : public lgfx::LGFX_Device
 #endif
 
 #if HAS_TOUCHSCREEN
+#if defined(USE_XPT2046)
+        // Resistive SPI touch, not the I2C capacitive part the rest of this block assumes.
+        // Mirrors the XPT2046 setup in the ILI9341 block: boards sold as ESP32-2432S028R
+        // ship with either panel controller but the same XPT2046 on its own dedicated pins.
+        {
+            auto touch_cfg = _touch_instance.config();
+
+            // These live in an anonymous union with no default initialisers, so set all four.
+            // spi_host = -1 selects the driver's bit-bang path, which suits the dedicated
+            // touch pins - no hardware SPI host shared with the panel.
+            touch_cfg.spi_host = -1;
+            touch_cfg.pin_sclk = TOUCH_SCLK;
+            touch_cfg.pin_mosi = TOUCH_MOSI;
+            touch_cfg.pin_miso = TOUCH_MISO;
+
+            touch_cfg.pin_cs = TOUCH_CS;
+            // Leave pin_int unset: the driver bails out of getTouchRaw() before any SPI
+            // read whenever this pin reads high, and GPIO34-39 have no internal pullup.
+            touch_cfg.pin_int = -1;
+            touch_cfg.freq = 2500000;     // XPT2046 max; matches TFT_eSPI SPI_TOUCH_FREQUENCY
+            touch_cfg.bus_shared = false; // dedicated pins - no panel-bus arbitration needed
+
+            // Raw ADC span the controller reports at the panel edges.
+            touch_cfg.x_min = 300;
+            touch_cfg.x_max = 3900;
+            touch_cfg.y_min = 400;
+            touch_cfg.y_max = 3900;
+            touch_cfg.offset_rotation = 0;
+
+            _touch_instance.config(touch_cfg);
+            _panel_instance.setTouch(&_touch_instance);
+        }
+#else
         // Configure settings for touch screen control.
         {
             auto cfg = _touch_instance.config();
@@ -771,6 +862,7 @@ class LGFX : public lgfx::LGFX_Device
             _panel_instance.setTouch(&_touch_instance);
         }
 #endif
+#endif
 
         setPanel(&_panel_instance); // Sets the panel to use.
     }
@@ -786,6 +878,9 @@ class LGFX : public lgfx::LGFX_Device
     lgfx::Panel_ST7796 _panel_instance;
     lgfx::Bus_SPI _bus_instance;
     lgfx::Light_PWM _light_instance;
+#if defined(USE_XPT2046)
+    lgfx::Touch_XPT2046 _touch_instance;
+#endif
 
   public:
     LGFX(void)
@@ -854,6 +949,39 @@ class LGFX : public lgfx::LGFX_Device
 
             _light_instance.config(cfg);
             _panel_instance.setLight(&_light_instance); // Set the backlight on the panel.
+        }
+#endif
+
+#if defined(USE_XPT2046)
+        {
+            // XPT2046 touch SHARING the panel's SPI bus. Unlike the dedicated-pin ST7789
+            // path (spi_host = -1 bit-bang), the LCDWIKI 3.5" wires the XPT2046 onto the
+            // LCD's own HSPI pins (TOUCH_SCLK/MOSI/MISO == TFT_SCLK/MOSI/MISO), so touch
+            // runs on the same hardware SPI host and LovyanGFX arbitrates it against the
+            // panel via bus_shared. Matches cyd-bulb-controller's cyd35 (TFT_eSPI) wiring.
+            auto touch_cfg = _touch_instance.config();
+
+            touch_cfg.spi_host = ST7796_SPI_HOST; // share the panel's hardware SPI host
+            touch_cfg.pin_sclk = TOUCH_SCLK;
+            touch_cfg.pin_mosi = TOUCH_MOSI;
+            touch_cfg.pin_miso = TOUCH_MISO;
+            touch_cfg.pin_cs = TOUCH_CS;
+            // Polled, not interrupt-driven. Leaving pin_int set would make getTouchRaw()
+            // bail whenever the pin reads high, and GPIO34-39 have no internal pullup.
+            touch_cfg.pin_int = -1;
+            touch_cfg.freq = 2500000;    // XPT2046 max; the panel keeps SPI_FREQUENCY
+            touch_cfg.bus_shared = true; // arbitrate against the panel on the shared bus
+
+            // Raw ADC span the controller reports at the panel edges; the one-time 4-point
+            // runtime calibration refines these, so they are only a starting point.
+            touch_cfg.x_min = 300;
+            touch_cfg.x_max = 3900;
+            touch_cfg.y_min = 400;
+            touch_cfg.y_max = 3900;
+            touch_cfg.offset_rotation = 0;
+
+            _touch_instance.config(touch_cfg);
+            _panel_instance.setTouch(&_touch_instance);
         }
 #endif
 
@@ -1048,6 +1176,12 @@ static LGFX *tft = nullptr;
 #define TFT_BL ILI9341_BACKLIGHT_EN
 #endif
 
+// Panels wired with the X axis reversed render mirrored at offset 0; values 4~7 mirror.
+// Default 0 preserves the previous hardcoded behaviour for existing ILI9341 variants.
+#ifndef TFT_OFFSET_ROTATION
+#define TFT_OFFSET_ROTATION 0
+#endif
+
 class LGFX : public lgfx::LGFX_Device
 {
 #if defined(ILI9341_DRIVER)
@@ -1057,6 +1191,9 @@ class LGFX : public lgfx::LGFX_Device
 #endif
     lgfx::Bus_SPI _bus_instance;
     lgfx::Light_PWM _light_instance;
+#if defined(USE_XPT2046)
+    lgfx::Touch_XPT2046 _touch_instance;
+#endif
 
   public:
     LGFX(void)
@@ -1101,7 +1238,7 @@ class LGFX : public lgfx::LGFX_Device
             cfg.panel_height = TFT_HEIGHT; // actual displayable height
             cfg.offset_x = TFT_OFFSET_X;   // Panel offset amount in X direction
             cfg.offset_y = TFT_OFFSET_Y;   // Panel offset amount in Y direction
-            cfg.offset_rotation = 0;       // Rotation direction value offset 0~7 (4~7 is upside down)
+            cfg.offset_rotation = TFT_OFFSET_ROTATION; // Rotation direction value offset 0~7 (4~7 is mirrored)
             cfg.dummy_read_pixel = 8;      // Number of bits for dummy read before pixel readout
             cfg.dummy_read_bits = 1;       // Number of bits for dummy read before non-pixel data read
             cfg.readable = true;           // Set to true if data can be read
@@ -1133,6 +1270,39 @@ class LGFX : public lgfx::LGFX_Device
         }
 #endif
 
+#if defined(USE_XPT2046)
+        {
+            // Configure settings for touch control. The XPT2046 shares the panel's SPI bus but
+            // cannot run at panel speed, so it gets its own (much lower) clock.
+            auto touch_cfg = _touch_instance.config();
+
+            // These live in an anonymous union with no default initialisers, so set all four.
+            // spi_host = -1 selects the driver's bit-bang path. On boards where the
+            // XPT2046 has its own pins (not the panel bus) that is both safe and simpler
+            // than sharing a hardware SPI host with the display.
+            touch_cfg.spi_host = -1;
+            touch_cfg.pin_sclk = TOUCH_SCLK;
+            touch_cfg.pin_mosi = TOUCH_MOSI;
+            touch_cfg.pin_miso = TOUCH_MISO;
+
+            touch_cfg.pin_cs = TOUCH_CS;
+            // Leave pin_int unset: the driver bails out of getTouchRaw() before any SPI
+            // read whenever this pin reads high, and GPIO34-39 have no internal pullup.
+            touch_cfg.pin_int = -1;
+            touch_cfg.freq = 2500000; // XPT2046 max; matches TFT_eSPI SPI_TOUCH_FREQUENCY
+            touch_cfg.bus_shared = false; // dedicated pins - no panel-bus arbitration needed
+
+            // Raw ADC span the controller reports at the panel edges.
+            touch_cfg.x_min = 300;
+            touch_cfg.x_max = 3900;
+            touch_cfg.y_min = 400;
+            touch_cfg.y_max = 3900;
+            touch_cfg.offset_rotation = 0;
+
+            _touch_instance.config(touch_cfg);
+            _panel_instance.setTouch(&_touch_instance);
+        }
+#endif
         setPanel(&_panel_instance);
     }
 };
@@ -1505,6 +1675,24 @@ namespace
 {
 static constexpr uint8_t kFullRepaintChunkRows = 8;
 
+#ifndef OLEDDISPLAY_DOUBLE_BUFFER
+// Width of one change-tracking tile, in columns. A tile is this many contiguous bytes of one
+// 8-row page of the 1-bit buffer, so a change anywhere in it repaints at most kTileCols x 8 px.
+static constexpr uint32_t kTileCols = 32;
+
+// FNV-1a. A 32-bit hash makes a missed change (two different tiles hashing equal) a ~2^-32
+// event per changed tile; a narrower one would leave visible stale pixels far more often.
+static inline uint32_t tileHashOf(const uint8_t *p, uint32_t n)
+{
+    uint32_t h = 2166136261u;
+    while (n--) {
+        h ^= *p++;
+        h *= 16777619u;
+    }
+    return h;
+}
+#endif
+
 static inline uint16_t getThemeDefaultOnColor()
 {
     return graphics::TFTPalette::White;
@@ -1524,7 +1712,7 @@ TFTDisplay::TFTDisplay(uint8_t address, int sda, int scl, OLEDDISPLAY_GEOMETRY g
 {
     LOG_DEBUG("TFTDisplay");
 
-#ifdef TFT_BL
+#if defined(TFT_BL) && !defined(TFT_BL_LGFX_PWM) // LGFX PWM boards switch the backlight via setBrightness()
     GpioPin *p = new GpioHwPin(TFT_BL);
 
     if (!TFT_BACKLIGHT_ON) { // Need to invert the pin before hardware
@@ -1545,6 +1733,14 @@ TFTDisplay::TFTDisplay(uint8_t address, int sda, int scl, OLEDDISPLAY_GEOMETRY g
         setGeometry(GEOMETRY_RAWMODE, portduino_config.displayHeight, portduino_config.displayHeight);
     }
 
+#elif defined(SCREEN_ROTATE_RUNTIME)
+    // Canvas half of the runtime orientation; the panel half is in init(). Swapping these
+    // does not resize the framebuffer - displayWidth * maxDisplayHeight / 8 is the same
+    // either way round - so no reallocation is involved here.
+    if (tftRuntimeLandscape())
+        setGeometry(GEOMETRY_RAWMODE, TFT_HEIGHT, TFT_WIDTH);
+    else
+        setGeometry(GEOMETRY_RAWMODE, TFT_WIDTH, TFT_HEIGHT);
 #elif defined(SCREEN_ROTATE)
     setGeometry(GEOMETRY_RAWMODE, TFT_HEIGHT, TFT_WIDTH);
 #else
@@ -1563,8 +1759,29 @@ TFTDisplay::~TFTDisplay()
         free(repaintChunkBuffer);
         repaintChunkBuffer = nullptr;
     }
+#ifndef OLEDDISPLAY_DOUBLE_BUFFER
+    if (tileHash != nullptr) {
+        free(tileHash);
+        tileHash = nullptr;
+    }
+#endif
     memaudit::set("display", 0);
 }
+
+#ifndef OLEDDISPLAY_DOUBLE_BUFFER
+/// Record the whole 1-bit buffer as pushed - the hash equivalent of memcpy(buffer_back, buffer).
+void TFTDisplay::rehashAllTiles()
+{
+    const uint32_t pages = (displayHeight + 7) / 8;
+    for (uint32_t page = 0; page < pages; page++) {
+        const uint8_t *row = buffer + page * displayWidth;
+        for (uint32_t t = 0; t < tileCols; t++) {
+            const uint32_t x0 = t * kTileCols;
+            tileHash[page * tileCols + t] = tileHashOf(row + x0, min<uint32_t>(kTileCols, displayWidth - x0));
+        }
+    }
+}
+#endif
 
 // Write the buffer to the display memory
 void TFTDisplay::display()
@@ -1606,8 +1823,18 @@ void TFTDisplay::display(bool fromBlank)
     const bool forceFullRepaint = fromBlank || themeDefaultsChanged;
 
     // If theme defaults changed, reset panel background immediately so stale pixels don't linger.
+    // Rows a direct drawer has reserved are left alone, the same rule the blit below follows.
     if (forceFullRepaint) {
-        tft->fillScreen(defaultOffColor);
+        const int16_t r0 = graphics::s_directRowStart;
+        const int16_t r1 = graphics::s_directRowEnd;
+        if (r1 > r0) {
+            if (r0 > 0)
+                tft->fillRect(0, 0, displayWidth, r0, defaultOffColor);
+            if (r1 < (int16_t)displayHeight)
+                tft->fillRect(0, r1, displayWidth, displayHeight - r1, defaultOffColor);
+        } else {
+            tft->fillScreen(defaultOffColor);
+        }
     }
 
     colorTftWhite = (defaultOnColor >> 8) | ((defaultOnColor & 0xFF) << 8);
@@ -1617,11 +1844,16 @@ void TFTDisplay::display(bool fromBlank)
     static uint32_t lastColorFrameSignature = 0;
     const bool hasColorRegions = graphics::getTFTColorRegionCount() > 0;
     const uint32_t colorFrameSignature = graphics::getTFTColorFrameSignature();
-    const bool forceFullColorRepaint = forceFullRepaint || (colorFrameSignature != lastColorFrameSignature);
+    graphics::expireDirectRows(); // before consuming the release flag it may set
+    const bool forceFullColorRepaint =
+        forceFullRepaint || (colorFrameSignature != lastColorFrameSignature) || graphics::consumeDirectRelease();
 
     // When region roles/layout changed, color can differ even with identical monochrome glyph bits.
     // Repaint full frame only for those frames, then return to diff-based updates.
     if (forceFullColorRepaint) {
+        // Anything drawn straight to the panel is about to be painted over - see
+        // graphics::tftDirectAvailable(). Bumping this is how those callers find out.
+        graphics::tftNoteFullRepaint();
         for (uint32_t yStart = 0; yStart < displayHeight; yStart += kFullRepaintChunkRows) {
             const uint32_t rowsThisChunk = min<uint32_t>(kFullRepaintChunkRows, displayHeight - yStart);
             for (uint32_t row = 0; row < rowsThisChunk; row++) {
@@ -1657,14 +1889,30 @@ void TFTDisplay::display(bool fromBlank)
                     }
                 }
             }
+            // Push in runs, skipping any rows a direct drawer has reserved - repainting
+            // those would paint black over what it drew. See tftReserveDirectRows().
+            for (uint32_t r = 0; r < rowsThisChunk;) {
+                while (r < rowsThisChunk && graphics::rowIsReserved(yStart + r))
+                    r++;
+                const uint32_t runStart = r;
+                while (r < rowsThisChunk && !graphics::rowIsReserved(yStart + r))
+                    r++;
+                if (r > runStart) {
+                    uint16_t *runBuf = repaintChunkBuffer + (runStart * displayWidth);
 #if defined(USE_ARDUINO_GFX)
-            tft->draw16bitBeRGBBitmap(0, yStart, repaintChunkBuffer, displayWidth, rowsThisChunk);
+                    tft->draw16bitBeRGBBitmap(0, yStart + runStart, runBuf, displayWidth, r - runStart);
 #else
-            tft->pushImage(0, yStart, displayWidth, rowsThisChunk, repaintChunkBuffer);
+                    tft->pushImage(0, yStart + runStart, displayWidth, r - runStart, runBuf);
 #endif
+                }
+            }
         }
 
+#ifdef OLEDDISPLAY_DOUBLE_BUFFER
         memcpy(buffer_back, buffer, displayBufferSize);
+#else
+        rehashAllTiles();
+#endif
         lastColorFrameSignature = colorFrameSignature;
         haveLastDefaults = true;
         lastDefaultOnColor = defaultOnColor;
@@ -1674,11 +1922,67 @@ void TFTDisplay::display(bool fromBlank)
     }
 #endif
 
+#ifndef OLEDDISPLAY_DOUBLE_BUFFER
+    int32_t scannedPage = -1;  // page whose tiles were last hashed this pass
+    bool pageDirty = false;    // any tile in scannedPage changed
+    uint32_t pageFirstX = 0;   // first column of the first changed tile
+    uint32_t pageLastX = 0;    // last column of the last changed tile
+#endif
     y = 0;
     while (y < displayHeight) {
+        // Rows a direct drawer owns are never pushed from the 1-bit buffer; it draws all of
+        // them itself, and anything placed here in the buffer simply will not be shown.
+        if (graphics::rowIsReserved(y)) {
+            y++;
+            continue;
+        }
         y_byteIndex = (y / 8) * displayWidth;
         y_byteMask = (1 << (y & 7));
 
+#ifndef OLEDDISPLAY_DOUBLE_BUFFER
+        // Steps 1+2 without a back buffer. Hash every tile of this row's page once, on the first
+        // row of the page this pass reaches (not necessarily row 0 of it - reserved rows can push
+        // the entry point mid-page). Committing the new hashes straight away is the analogue of
+        // the memcpy into buffer_back: it records reserved rows as pushed too, and a released
+        // reservation forces a full repaint that re-hashes everything.
+        if (static_cast<int32_t>(y / 8) != scannedPage) {
+            scannedPage = y / 8;
+            pageDirty = false;
+            uint32_t *hashes = tileHash + scannedPage * tileCols;
+            for (uint32_t t = 0; t < tileCols; t++) {
+                const uint32_t x0 = t * kTileCols;
+                const uint32_t n = min<uint32_t>(kTileCols, displayWidth - x0);
+                const uint8_t *src = buffer + y_byteIndex + x0;
+                const uint32_t h = tileHashOf(src, n);
+                bool dirty;
+                if (forceFullRepaint) {
+                    // The panel was just cleared to background: only tiles with set pixels matter.
+                    dirty = false;
+                    for (uint32_t i = 0; i < n && !dirty; i++)
+                        dirty = src[i] != 0;
+                } else {
+                    dirty = h != hashes[t];
+                }
+                hashes[t] = h;
+                if (dirty) {
+                    if (!pageDirty)
+                        pageFirstX = x0;
+                    pageLastX = x0 + n - 1;
+                    pageDirty = true;
+                }
+            }
+        }
+        if (!pageDirty) {
+            y = (scannedPage + 1) * 8; // nothing changed in this page - skip its remaining rows
+            continue;
+        }
+        // Every row of a changed page pushes the page's changed span. Rows inside it that did not
+        // change are rewritten with the colour they already have, so nothing visibly flashes.
+        {
+            const uint32_t x_FirstChanged = pageFirstX;
+            const uint32_t x_LastChanged = pageLastX;
+            (void)dblbuf_isset;
+#else
         // Step 1: Do a quick scan of 8 rows together. This allows fast-forwarding over unchanged screen areas.
         if (y_byteMask == 1) {
             if (!forceFullRepaint) {
@@ -1730,6 +2034,7 @@ void TFTDisplay::display(bool fromBlank)
                 }
                 x_LastChanged--;
             }
+#endif
 
             // Align the first pixel for update to an even number so the total alignment of
             // the data will be at 32-bit boundary, which is required by GDMA SPI transfers.
@@ -1837,9 +2142,13 @@ void TFTDisplay::display(bool fromBlank)
         }
         y++;
     }
+#ifdef OLEDDISPLAY_DOUBLE_BUFFER
     // Copy the Buffer to the Back Buffer
     if (somethingChanged)
         memcpy(buffer_back, buffer, displayBufferSize);
+#else
+    (void)somethingChanged; // tile hashes are committed per page as each page is scanned
+#endif
 
 #if GRAPHICS_TFT_COLORING_ENABLED
     lastColorFrameSignature = colorFrameSignature;
@@ -1996,7 +2305,7 @@ void TFTDisplay::sendCommand(uint8_t com)
         unphone.backlight(true); // using unPhone library
 #endif
 #if defined(RAK14014) || defined(HELTEC_MESH_NODE_T096) || defined(HELTEC_MESH_NODE_T1)
-#elif !defined(M5STACK) && !defined(ST7789_CS) && !defined(TFT_NV3031B) &&                                                       \
+#elif !defined(M5STACK) && !defined(ST7789_CS) && !defined(TFT_NV3031B) && !defined(TFT_BL_LGFX_PWM) &&                          \
     !defined(USE_ARDUINO_GFX) // T-Deck gets brightness set in Screen.cpp in the handleSetOn function
         tft->setBrightness(172);
 #endif
@@ -2074,6 +2383,59 @@ void TFTDisplay::setDisplayBrightness(uint8_t _brightness)
     LOG_DEBUG("Brightness is set to value: %i ", _brightness);
 #endif
 }
+
+#ifdef LCDWIKI_PANEL_INVERT_TOGGLE
+// Panel-level inversion. tft->invertDisplay() sends the controller's INVON/INVOFF
+// command; this is NOT config.display.displaymode, which only drives the monochrome
+// header bitmap in SharedUIDisplay and is inert once GRAPHICS_TFT_COLORING_ENABLED is on.
+//
+// Boards sold as ESP32-2432S028R ship panels of either polarity under one product name,
+// so which way round looks right is a per-board fact and has to be a user control.
+// Stored in NVS rather than uiconfig because DeviceUIConfig has no field for it and
+// adding one would mean regenerating protobufs.
+// Out-of-the-box polarity until the user toggles it; a variant whose panel ships negative
+// sets LCDWIKI_PANEL_INVERT_DEFAULT 1 so a fresh flash is right without a trip to the menu.
+#ifndef LCDWIKI_PANEL_INVERT_DEFAULT
+#define LCDWIKI_PANEL_INVERT_DEFAULT 0
+#endif
+static bool tftInverted = LCDWIKI_PANEL_INVERT_DEFAULT;
+
+bool TFTDisplay::getDisplayInverted()
+{
+    return tftInverted;
+}
+
+void TFTDisplay::setDisplayInverted(bool inverted)
+{
+    tftInverted = inverted;
+    if (tft)
+        tft->invertDisplay(inverted);
+#ifdef ARCH_ESP32
+    Preferences prefs;
+    if (prefs.begin("tftpanel", false)) {
+        prefs.putBool("invert", inverted);
+        prefs.end();
+    }
+#endif
+    LOG_INFO("Panel inversion %s", inverted ? "ON" : "OFF");
+}
+
+/// Restore the saved inversion at boot. Separate from setDisplayInverted() so init()
+/// does not write back the value it just read.
+static void tftRestoreInversion()
+{
+#ifdef ARCH_ESP32
+    Preferences prefs;
+    if (prefs.begin("tftpanel", true)) {
+        tftInverted = prefs.getBool("invert", LCDWIKI_PANEL_INVERT_DEFAULT);
+        prefs.end();
+    }
+#endif
+    if (tft)
+        tft->invertDisplay(tftInverted);
+    LOG_INFO("Panel inversion restored: %s", tftInverted ? "ON" : "OFF");
+}
+#endif
 
 void TFTDisplay::flipScreenVertically()
 {
@@ -2191,10 +2553,83 @@ bool TFTDisplay::connect()
 #elif ARCH_PORTDUINO || defined(SENSECAP_INDICATOR) || defined(T_LORA_PAGER) || defined(T_WATCH_ULTRA) ||                        \
     defined(SEEED_WIO_TRACKER_L2)
     tft->setRotation(0); // use config.yaml to set rotation
+#elif defined(SCREEN_ROTATE_RUNTIME)
+    // Panel half of the runtime orientation; the canvas half is in the constructor.
+    tft->setRotation(tftRuntimeLandscape() ? TFT_ROTATION_LANDSCAPE : TFT_ROTATION_PORTRAIT);
+    LOG_INFO("Display orientation: %s (display.flip_screen=%d)", tftRuntimeLandscape() ? "landscape" : "portrait",
+             (int)config.display.flip_screen);
 #else
-    tft->setRotation(3); // Orient horizontal and wide underneath the silkscreen name label
+    tft->setRotation(TFT_ROTATION); // Orient horizontal and wide underneath the silkscreen name label
 #endif
     tft->fillScreen(getThemeDefaultOffColor());
+
+#ifdef LCDWIKI_PANEL_INVERT_TOGGLE
+    tftRestoreInversion();
+#endif
+
+#if defined(USE_XPT2046)
+    // hasTouch() is never called anywhere, so a panel with no touch driver bound
+    // fails silently. Say so explicitly at boot.
+    LOG_INFO("Touchscreen: %s (%dx%d)", tft->touch() ? "XPT2046 bound" : "NOT BOUND - touch is dead",
+             (int)tft->width(), (int)tft->height());
+
+
+#ifdef ARCH_ESP32
+    if (tft->touch()) {
+        // XPT2046 is resistive and needs a one-time 4-point calibration; the static
+        // x_min/x_max ranges are only approximate and mis-hit small targets like keyboard
+        // keys. Persist in NVS so this only appears on first boot. Hold the user button
+        // at boot to force recalibration.
+        constexpr size_t kCalBytes = sizeof(uint16_t) * 8;
+        uint16_t calData[8] = {0};
+        Preferences prefs;
+        bool haveCal = false;
+
+        // Calibration maps raw touch axes onto screen axes, so it is only valid for the
+        // orientation it was captured in. Keeping one key per orientation means flipping
+        // back and forth reuses whichever calibration was already done for that side
+        // instead of forcing a fresh 4-point tap every time the setting changes.
+#ifdef SCREEN_ROTATE_RUNTIME
+        const char *calKey = tftRuntimeLandscape() ? "cal_ls" : "cal_pt";
+#else
+        const char *calKey = "cal";
+#endif
+
+        if (prefs.begin("touchcal", true)) {
+            haveCal = (prefs.getBytes(calKey, calData, kCalBytes) == kCalBytes);
+            prefs.end();
+        }
+
+        bool forceRecal = false;
+#ifdef BUTTON_PIN
+        pinMode(BUTTON_PIN, INPUT_PULLUP);
+        if (digitalRead(BUTTON_PIN) == LOW) {
+            forceRecal = true;
+            LOG_INFO("Button held at boot - forcing touch recalibration");
+        }
+#endif
+        if (haveCal && !forceRecal) {
+            tft->setTouchCalibrate(calData);
+            LOG_INFO("Touch calibration restored from NVS (%s)", calKey);
+        } else {
+            LOG_INFO("Running touch calibration (%s)", calKey);
+            tft->fillScreen((uint32_t)0x000000U);
+            tft->setTextColor((uint32_t)0xFFFFFFU, (uint32_t)0x000000U);
+            tft->drawString("Touch calibration", 10, 10);
+            tft->drawString("Tap each corner marker", 10, 30);
+            delay(1500);
+            tft->calibrateTouch(calData, (uint32_t)0xFFFFFFU, (uint32_t)0x000000U, 20);
+            LOG_INFO("Touch cal captured: %u %u %u %u %u %u %u %u", calData[0], calData[1], calData[2], calData[3],
+                     calData[4], calData[5], calData[6], calData[7]);
+            if (prefs.begin("touchcal", false)) {
+                prefs.putBytes(calKey, calData, kCalBytes);
+                prefs.end();
+            }
+            tft->fillScreen(getThemeDefaultOffColor());
+        }
+    }
+#endif
+#endif
 
     if (this->linePixelBuffer == NULL) {
 #if defined(CO5300_CS)
@@ -2218,7 +2653,208 @@ bool TFTDisplay::connect()
         }
         memaudit::add("display", sizeof(uint16_t) * displayWidth * kFullRepaintChunkRows);
     }
+#ifndef OLEDDISPLAY_DOUBLE_BUFFER
+    if (this->tileHash == NULL) {
+        tileCols = (displayWidth + kTileCols - 1) / kTileCols;
+        const size_t tiles = static_cast<size_t>(tileCols) * ((displayHeight + 7) / 8);
+        // Zero-filled: no real tile hashes to 0 in practice, so the first display() repaints all.
+        this->tileHash = (uint32_t *)calloc(tiles, sizeof(uint32_t));
+        if (!this->tileHash) {
+            LOG_ERROR("Not enough memory to create TFT tile hashes");
+            return false;
+        }
+        memaudit::add("display", tiles * sizeof(uint32_t));
+    }
+#endif
     return true;
 }
+
+namespace graphics
+{
+static uint32_t s_fullRepaints = 0;
+
+void tftNoteFullRepaint()
+{
+    s_fullRepaints++;
+}
+
+void tftReserveDirectRows(int16_t y0, int16_t y1, uint32_t leaseMs)
+{
+    s_directRowStart = y0;
+    s_directRowEnd = y1;
+    s_directExpiry = millis() + leaseMs; // refreshed every time the owner draws
+}
+
+/// Drop a lapsed reservation. Called once per blit, not per row.
+static void expireDirectRows()
+{
+    if (s_directRowEnd > s_directRowStart && (int32_t)(millis() - s_directExpiry) > 0)
+        tftReleaseDirectRows();
+}
+
+void tftReleaseDirectRows()
+{
+    if (s_directRowEnd > s_directRowStart)
+        s_directReleased = true;
+    s_directRowStart = 0;
+    s_directRowEnd = 0;
+}
+
+uint32_t tftFullRepaintCounter()
+{
+    return s_fullRepaints;
+}
+
+// Guarded to the LovyanGFX variants that opt in: `tft` is a different type in the TFT_eSPI
+// and Arduino_GFX branches above, with a different drawing API.
+#if defined(MESHTASTIC_MAP_DIRECT_COLOR) && defined(USE_TFTDISPLAY)
+
+bool tftDirectAvailable()
+{
+    return tft != nullptr;
+}
+
+void tftDirectFillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color)
+{
+    if (tft)
+        tft->fillRect(x, y, w, h, color);
+}
+
+void tftDirectBatch(bool begin)
+{
+    if (!tft)
+        return;
+    if (begin)
+        tft->startWrite();
+    else
+        tft->endWrite();
+}
+
+void tftDirectLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t color, uint8_t width)
+{
+    if (!tft)
+        return;
+    tft->drawLine(x0, y0, x1, y1, color);
+    // Thick lines as parallel 1 px lines offset across the line's minor axis. drawWideLine is
+    // anti-aliased and many times slower per pixel, which made every major road the most
+    // expensive thing on the map; at 2-3 px the edge smoothing is not visible anyway.
+    const bool steep = abs(y1 - y0) > abs(x1 - x0);
+    for (uint8_t k = 1; k < width; k++) {
+        const int16_t o = (k & 1) ? (int16_t)((k + 1) / 2) : (int16_t)(-(k / 2));
+        if (steep)
+            tft->drawLine(x0 + o, y0, x1 + o, y1, color);
+        else
+            tft->drawLine(x0, y0 + o, x1, y1 + o, color);
+    }
+}
+
+void tftDirectCircle(int16_t x, int16_t y, int16_t r, uint16_t color, bool filled)
+{
+    if (!tft)
+        return;
+    if (filled)
+        tft->fillCircle(x, y, r, color);
+    else
+        tft->drawCircle(x, y, r, color);
+}
+
+void tftDirectText(int16_t x, int16_t y, const char *s, uint16_t fg, uint16_t bg)
+{
+    if (!tft || !s)
+        return;
+    tft->setTextColor(fg, bg); // opaque background = the halo, for free
+    tft->setTextDatum(textdatum_t::top_left);
+    tft->drawString(s, x, y);
+}
+
+int16_t tftDirectTextWidth(const char *s)
+{
+    return (tft && s) ? (int16_t)tft->textWidth(s) : 0;
+}
+
+int16_t tftDirectTextHeight()
+{
+    return tft ? (int16_t)tft->fontHeight() : 8;
+}
+void tftDirectFillRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_t r, uint16_t color)
+{
+    if (tft)
+        tft->fillRoundRect(x, y, w, h, r, color);
+}
+void tftDirectFillTriangle(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t x2, int16_t y2, uint16_t color)
+{
+    if (tft)
+        tft->fillTriangle(x0, y0, x1, y1, x2, y2, color);
+}
+static const lgfx::IFont *fontFor(TftFont font)
+{
+    return font == TftFont::Large ? (const lgfx::IFont *)&lgfx::fonts::Font4 : (const lgfx::IFont *)&lgfx::fonts::Font2;
+}
+void tftDirectTextF(int16_t x, int16_t y, const char *s, uint16_t fg, uint16_t bg, TftFont font, bool centered)
+{
+    if (!tft || !s)
+        return;
+    const lgfx::IFont *prev = tft->getFont();
+    tft->setFont(fontFor(font));
+    tft->setTextColor(fg, bg);
+    tft->setTextDatum(centered ? textdatum_t::middle_center : textdatum_t::top_left);
+    tft->drawString(s, x, y);
+    tft->setTextDatum(textdatum_t::top_left);
+    tft->setFont(prev);
+}
+int16_t tftDirectTextWidthF(const char *s, TftFont font)
+{
+    if (!tft || !s)
+        return 0;
+    const lgfx::IFont *prev = tft->getFont();
+    tft->setFont(fontFor(font));
+    const int16_t w = (int16_t)tft->textWidth(s);
+    tft->setFont(prev);
+    return w;
+}
+int16_t tftDirectTextHeightF(TftFont font)
+{
+    if (!tft)
+        return font == TftFont::Large ? 26 : 16;
+    const lgfx::IFont *prev = tft->getFont();
+    tft->setFont(fontFor(font));
+    const int16_t h = (int16_t)tft->fontHeight();
+    tft->setFont(prev);
+    return h;
+}
+
+#else
+
+bool tftDirectAvailable()
+{
+    return false;
+}
+void tftDirectFillRect(int16_t, int16_t, int16_t, int16_t, uint16_t) {}
+void tftDirectLine(int16_t, int16_t, int16_t, int16_t, uint16_t, uint8_t) {}
+void tftDirectBatch(bool) {}
+void tftDirectCircle(int16_t, int16_t, int16_t, uint16_t, bool) {}
+void tftDirectText(int16_t, int16_t, const char *, uint16_t, uint16_t) {}
+int16_t tftDirectTextWidth(const char *)
+{
+    return 0;
+}
+int16_t tftDirectTextHeight()
+{
+    return 8;
+}
+void tftDirectFillRoundRect(int16_t, int16_t, int16_t, int16_t, int16_t, uint16_t) {}
+void tftDirectFillTriangle(int16_t, int16_t, int16_t, int16_t, int16_t, int16_t, uint16_t) {}
+void tftDirectTextF(int16_t, int16_t, const char *, uint16_t, uint16_t, TftFont, bool) {}
+int16_t tftDirectTextWidthF(const char *, TftFont)
+{
+    return 0;
+}
+int16_t tftDirectTextHeightF(TftFont font)
+{
+    return font == TftFont::Large ? 26 : 16;
+}
+
+#endif
+} // namespace graphics
 
 #endif // USE_TFTDISPLAY

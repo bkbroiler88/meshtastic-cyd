@@ -3,6 +3,7 @@
 #include "configuration.h"
 #include "error.h"
 #include "mesh/NodeDB.h"
+#include "mesh/RadioTuning.h"
 #ifdef ARCH_PORTDUINO
 #include "PortduinoGlue.h"
 #endif
@@ -29,6 +30,10 @@ SX126xInterface<T>::SX126xInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs
     : RadioLibInterface(hal, cs, irq, rst, busy, &lora), lora(&module)
 {
     LOG_DEBUG_RADIO("SX126xInterface(cs=%d, irq=%d, rst=%d, busy=%d)", cs, irq, rst, busy);
+#ifdef RADIO_TUNING_MENU
+    diagCs = cs;
+    diagBusy = busy;
+#endif
 }
 
 /// Initialise the Driver transport hardware and software.
@@ -98,6 +103,9 @@ template <typename T> bool SX126xInterface<T>::init()
     if (!reinitChip())
         return false;
     boundBusyWait();
+#ifdef RADIO_TUNING_MENU
+    captureChipDiag("boot", radiotune::SnapKind::Boot); // read + clear what begin() latched
+#endif
 
     startReceive(); // start receiving
 
@@ -457,6 +465,10 @@ template <typename T> int16_t SX126xInterface<T>::trySetStandby()
 
     if (err != RADIOLIB_ERR_NONE)
         LOG_DEBUG_RADIO("SX126x standby %s%d", radioLibErr, err);
+#ifdef RADIO_TUNING_MENU
+    if (err != RADIOLIB_ERR_NONE)
+        captureChipDiag("standby-fail", radiotune::SnapKind::StandbyFail);
+#endif
 #ifdef ARCH_PORTDUINO
     if (err != RADIOLIB_ERR_NONE)
         portduino_status.LoRa_in_error = true;
@@ -469,6 +481,193 @@ template <typename T> int16_t SX126xInterface<T>::trySetStandby()
     RadioLibInterface::setStandby();
     return err;
 }
+
+#ifdef SPECTRUM_ANALYZER
+#ifndef SPECTRUM_SETTLE_US
+#define SPECTRUM_SETTLE_US 1000 // PLL lock + RSSI averaging after SetRx, before GetRssiInst
+#endif
+#ifndef SPECTRUM_STRONG_SETTLE_US
+#define SPECTRUM_STRONG_SETTLE_US 4000 // extra AGC settling before re-reading a strong bin
+#endif
+
+template <typename T> bool SX126xInterface<T>::spectrumBegin()
+{
+    if (sendingPacket)
+        return false; // let the packet in flight finish first
+    disableInterrupt();
+    isReceiving = false;
+    activeReceiveStart = 0;
+    setTransmitEnable(false);
+    // XOSC standby keeps the TCXO running between steps, so a retune never waits on its start-up
+    if (lora.standby(RADIOLIB_SX126X_STANDBY_XOSC) != RADIOLIB_ERR_NONE)
+        return false;
+    if (lora.setBandwidth(125.0) != RADIOLIB_ERR_NONE) // RX bandwidth = sweep step
+        return false;
+    // Boosted RX gain helps weak packets but makes the front end clip early: strong nearby
+    // signals all read the same ~-49 dBm. Power-saving gain trades a little sensitivity for
+    // headroom. programModemParams() (spectrumEnd -> reconfigure) restores the configured mode.
+    lora.setRxBoostedGainMode(false);
+    // RadioLib drives RXEN only from its own mode calls; the raw SetRx in spectrumSample() is not
+    // one, so select the receive path here or the sweep would measure through an idle switch
+    module.setRfSwitchState(Module::MODE_RX);
+    spectrumPaused = true;
+    return true;
+}
+
+template <typename T> int16_t SX126xInterface<T>::spectrumSample(uint32_t hz)
+{
+    // Raw commands: RadioLib's setFrequency/startReceive add range checks, IRQ and packet setup
+    // that a few hundred retunes per sweep do not need.
+    const uint32_t frf = (uint32_t)(((uint64_t)hz << 25) / 32000000ULL);
+    const uint8_t stby = RADIOLIB_SX126X_STANDBY_XOSC;
+    const uint8_t freq[4] = {(uint8_t)(frf >> 24), (uint8_t)(frf >> 16), (uint8_t)(frf >> 8), (uint8_t)frf};
+    const uint8_t rxInf[3] = {0xFF, 0xFF, 0xFF};
+    if (module.SPIwriteStream(RADIOLIB_SX126X_CMD_SET_STANDBY, &stby, 1) != RADIOLIB_ERR_NONE ||
+        module.SPIwriteStream(RADIOLIB_SX126X_CMD_SET_RF_FREQUENCY, freq, 4) != RADIOLIB_ERR_NONE)
+        return INT16_MIN;
+    // Same as RadioLib's launchMode(): receive path selected, then SetRx without status verify
+    module.setRfSwitchState(Module::MODE_RX);
+    if (module.SPIwriteStream(RADIOLIB_SX126X_CMD_SET_RX, rxInf, 3, true, false) != RADIOLIB_ERR_NONE)
+        return INT16_MIN;
+    delayMicroseconds(SPECTRUM_SETTLE_US);
+    uint8_t raw = 0;
+    if (module.SPIreadStream(RADIOLIB_SX126X_CMD_GET_RSSI_INST, &raw, 1) != RADIOLIB_ERR_NONE)
+        return INT16_MIN;
+    if (raw < 2 * 75) { // above -75 dBm: includes the ~-65 dBm first-read clip itself
+        // Strong signal: the AGC is still backing the gain off when the first read is taken, so
+        // that reading clips. Give it time and read again; quiet bins keep the fast path.
+        delayMicroseconds(SPECTRUM_STRONG_SETTLE_US);
+        if (module.SPIreadStream(RADIOLIB_SX126X_CMD_GET_RSSI_INST, &raw, 1) != RADIOLIB_ERR_NONE)
+            return INT16_MIN;
+    }
+    return -(int16_t)raw / 2;
+}
+
+template <typename T> void SX126xInterface<T>::spectrumProbe(uint32_t hz)
+{
+    // Once per sweep, for the log: chip mode right after a raw sample, then the same frequency
+    // measured through RadioLib's own receive path. If only the second reads a real level, the
+    // raw retune sequence is what is wrong.
+    const int16_t rawDbm = spectrumSample(hz);
+    uint8_t st[2] = {RADIOLIB_SX126X_CMD_GET_STATUS, RADIOLIB_SX126X_CMD_NOP};
+    uint8_t in[2] = {0, 0};
+    module.hal->spiBeginTransaction();
+    module.hal->digitalWrite(diagCs, module.hal->GpioLevelLow);
+    module.hal->spiTransfer(st, 2, in);
+    module.hal->digitalWrite(diagCs, module.hal->GpioLevelHigh);
+    module.hal->spiEndTransaction();
+
+    lora.standby(RADIOLIB_SX126X_STANDBY_XOSC);
+    float hl = -999;
+    if (lora.setFrequency(hz / 1e6f, true) == RADIOLIB_ERR_NONE &&
+        lora.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS) == RADIOLIB_ERR_NONE) {
+        delay(5);
+        hl = lora.getRSSI(false);
+    }
+    LOG_INFO("Spectrum probe %lu Hz: raw %d dBm (status 0x%02x %s), RadioLib %d dBm, rxen=%d", (unsigned long)hz, rawDbm, in[1],
+             radiotune::chipModeName(in[1]), (int)hl, SX126X_RXEN != RADIOLIB_NC ? digitalRead(SX126X_RXEN) : -1);
+    lora.standby(RADIOLIB_SX126X_STANDBY_XOSC);
+    module.setRfSwitchState(Module::MODE_RX);
+}
+
+template <typename T> bool SX126xInterface<T>::spectrumTestTxStart(int8_t outDbm)
+{
+    // Antenna power -> chip power through the board's PA gain, the same table limitPower() uses
+    static const uint16_t gain[NUM_PA_POINTS] = {TX_GAIN_LORA};
+    int chip = outDbm - (int)gain[NUM_PA_POINTS - 1];
+    if (chip > SX126X_MAX_POWER)
+        chip = SX126X_MAX_POWER;
+    if (chip < -9)
+        chip = -9;
+
+    lora.standby(RADIOLIB_SX126X_STANDBY_XOSC);
+    // On the mesh channel, short (SF7) and on a private sync word: other nodes see energy, not packets
+    if (lora.setFrequency(getFreq()) != RADIOLIB_ERR_NONE || lora.setSpreadingFactor(7) != RADIOLIB_ERR_NONE ||
+        lora.setSyncWord(0x12) != RADIOLIB_ERR_NONE)
+        return false;
+#ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
+    int16_t err = lora.setOutputPower(chip, false);
+#else
+    int16_t err = lora.setOutputPower(chip);
+#endif
+    if (err != RADIOLIB_ERR_NONE)
+        return false;
+    setTransmitEnable(true);
+    static const uint8_t payload[16] = {'S', 'P', 'E', 'C', 'T', 'R', 'U', 'M', ' ', 'T', 'E', 'S', 'T'};
+    return lora.startTransmit(payload, sizeof(payload)) == RADIOLIB_ERR_NONE;
+}
+
+template <typename T> bool SX126xInterface<T>::spectrumTestTxDone()
+{
+    if (!(lora.getIrqFlags() & RADIOLIB_SX126X_IRQ_TX_DONE))
+        return false;
+    lora.finishTransmit();
+    setTransmitEnable(false);
+    lora.standby(RADIOLIB_SX126X_STANDBY_XOSC);
+    module.setRfSwitchState(Module::MODE_RX); // back to the receive path for the sweep
+    return true;
+}
+#endif
+
+#ifdef RADIO_TUNING_MENU
+template <typename T> void SX126xInterface<T>::captureChipDiag(const char *where, radiotune::SnapKind kind)
+{
+    radiotune::ChipSnapshot s;
+    s.atMs = Time::skipZero(Time::getMillis());
+    s.where = where;
+    RadioLibHal *hal = module.hal;
+    s.busyHigh = diagBusy != RADIOLIB_NC && hal->digitalRead(diagBusy);
+#if defined(SX126X_RXEN)
+    if (SX126X_RXEN != RADIOLIB_NC)
+        s.rxen = digitalRead(SX126X_RXEN);
+#endif
+
+    // Raw GetStatus, bypassing RadioLib's BUSY wait: the chip answers it even with BUSY high, and a
+    // stuck BUSY is exactly the case worth seeing. 0x00/0xFF means nothing drove MISO (asleep / dead).
+    if (diagCs != RADIOLIB_NC) {
+        uint8_t out[2] = {RADIOLIB_SX126X_CMD_GET_STATUS, RADIOLIB_SX126X_CMD_NOP};
+        uint8_t in[2] = {0, 0};
+        hal->spiBeginTransaction();
+        hal->digitalWrite(diagCs, hal->GpioLevelLow);
+        hal->spiTransfer(out, sizeof(out), in);
+        hal->digitalWrite(diagCs, hal->GpioLevelHigh);
+        hal->spiEndTransaction();
+        s.status = in[1];
+        s.answered = s.status != 0x00 && s.status != 0xFF;
+    }
+
+    // Everything else needs BUSY low; skip it rather than burn the BUSY timeout on a stuck chip
+    if (!s.busyHigh && s.answered) {
+        uint8_t e[2] = {0, 0};
+        if (module.SPIreadStream(RADIOLIB_SX126X_CMD_GET_DEVICE_ERRORS, e, 2, true, false) == RADIOLIB_ERR_NONE) {
+            s.errors = ((uint16_t)e[0] << 8) | e[1];
+            module.SPIreadRegisterBurst(RADIOLIB_SX126X_REG_OCP_CONFIGURATION, 1, &s.ocp);
+            module.SPIreadRegisterBurst(RADIOLIB_SX126X_REG_TX_CLAMP_CONFIG, 1, &s.txClamp);
+            module.SPIreadRegisterBurst(RADIOLIB_SX126X_REG_RX_GAIN, 1, &s.rxGain);
+            s.regsValid = true;
+            if (s.errors) {
+                // Latched until cleared - clear so the next snapshot shows only new errors
+                const uint8_t zero[2] = {RADIOLIB_SX126X_CMD_NOP, RADIOLIB_SX126X_CMD_NOP};
+                module.SPIwriteStream(RADIOLIB_SX126X_CMD_CLEAR_DEVICE_ERRORS, zero, 2, true, false);
+            }
+        }
+    }
+
+    radiotune::recordSnapshot(s, kind);
+
+    if ((kind == radiotune::SnapKind::TxDone || kind == radiotune::SnapKind::Boot) && !s.busyHigh && !s.errors) {
+        LOG_DEBUG("SX126x diag %s: status=0x%02x %s err=0x%04x ocp=0x%02x", where, s.status, radiotune::chipModeName(s.status),
+                  s.errors, s.ocp);
+        return;
+    }
+    LOG_WARN("SX126x diag %s: busy=%d status=0x%02x (%s, cmd=%u) err=0x%04x%s%s%s ocp=0x%02x clamp=0x%02x rxgain=0x%02x "
+             "rxen=%d",
+             where, s.busyHigh, s.status, s.answered ? radiotune::chipModeName(s.status) : "no answer", (s.status >> 1) & 0x07,
+             s.errors, (s.errors & RADIOLIB_SX126X_XOSC_START_ERR) ? " XOSC_START" : "",
+             (s.errors & RADIOLIB_SX126X_PA_RAMP_ERR) ? " PA_RAMP" : "", (s.errors & RADIOLIB_SX126X_PLL_LOCK_ERR) ? " PLL_LOCK" : "",
+             s.ocp, s.txClamp, s.rxGain, s.rxen);
+}
+#endif
 
 template <typename T> void SX126xInterface<T>::setStandby()
 {
@@ -513,6 +712,10 @@ template <typename T> void SX126xInterface<T>::startReceive()
     sleep();
 #else
 
+#ifdef SPECTRUM_ANALYZER
+    if (spectrumPaused)
+        return; // the analyzer owns the chip; spectrumEnd() re-arms RX through reconfigure()
+#endif
     setTransmitEnable(false);
 
     auto tryStartRx = [&]() -> int16_t { return startRxCommand(); };

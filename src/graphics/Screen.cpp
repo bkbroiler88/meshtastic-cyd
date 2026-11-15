@@ -45,6 +45,7 @@ extern NicheGraphics::BaseUIEInkDisplay *setupNicheGraphicsBaseUI();
 #include "TimeFormatters.h"
 #include "draw/ClockRenderer.h"
 #include "draw/DebugRenderer.h"
+#include "draw/MapRenderer.h"
 #include "draw/MenuHandler.h"
 #include "draw/MessageRenderer.h"
 #include "draw/NodeListRenderer.h"
@@ -712,7 +713,7 @@ void Screen::handleSetOn(bool on, FrameCallback einkScreensaver)
             graphics::backlightOn();
 #endif
 
-#if defined(ST7789_CS) &&                                                                                                        \
+#if (defined(ST7789_CS) || defined(TFT_BL_LGFX_PWM)) &&                                                                          \
     !defined(M5STACK) // set display brightness when turning on screens. Just moved function from TFTDisplay to here.
             static_cast<TFTDisplay *>(dispdev)->setDisplayBrightness(brightness);
 #endif
@@ -883,7 +884,7 @@ void Screen::setup()
     ui->getUiState()->userData = this;     // Allow static callbacks to access Screen instance
 
     // Apply loaded brightness
-#if defined(ST7789_CS)
+#if defined(ST7789_CS) || defined(TFT_BL_LGFX_PWM)
     static_cast<TFTDisplay *>(dispdev)->setDisplayBrightness(brightness);
 #elif defined(USE_OLED) || defined(USE_SSD1306) || defined(USE_SH1106) || defined(USE_SH1107) || defined(USE_SPISSD1306)
     dispdev->setBrightness(brightness);
@@ -1442,6 +1443,12 @@ void Screen::setFrames(FrameFocus focus)
         indicatorIcons.push_back(joystick_small);
         PUSH_FRAME_TITLE("Games");
     }
+#endif
+
+#if defined(BASEUI_HAS_MAP)
+    fsi.positions.map = numframes;
+    normalFrames[numframes++] = graphics::MapRenderer::drawMapFrame;
+    indicatorIcons.push_back(icon_compass);
 #endif
 
     fsi.positions.textMessage = numframes;
@@ -2200,6 +2207,17 @@ int Screen::handleInputEvent(const InputEvent *event)
         menuHandler::handleMenuSwitch(dispdev);
         return 0;
     }
+#if defined(BASEUI_HAS_MAP)
+    // The map owns taps that land on its own controls or markers. Anything else -
+    // notably left/right swipes - falls through so the carousel still works.
+    if (framesetInfo.positions.map != 255 && ui->getUiState()->currentFrame == framesetInfo.positions.map) {
+        if (graphics::MapRenderer::handleInput(event)) {
+            setFastFramerate();
+            return 0;
+        }
+    }
+#endif
+
     // UP/DOWN in message screen scrolls through message threads
     if (ui->getUiState()->currentFrame == framesetInfo.positions.textMessage) {
 

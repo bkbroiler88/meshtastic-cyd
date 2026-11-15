@@ -32,6 +32,7 @@ class menuHandler
         BuzzerModeMenuPicker,
         MuiPicker,
         BrightnessPicker,
+        OrientationPicker,
         RebootMenu,
         ShutdownMenu,
         NodePickerMenu,
@@ -66,6 +67,28 @@ class menuHandler
         ThemeMenu,
         HamModeConfirm,
         LicensedToNormalConfirm,
+#ifdef RADIO_TUNING_MENU
+        RadioTuningMenu,
+        TcxoDelayPicker,
+        AgcModePicker,
+        RxModePicker,
+        RadioDiagMenu,
+#endif
+#ifdef SPECTRUM_ANALYZER
+        SpectrumConfirm,
+#endif
+#ifdef LCDWIKI_EXTRAS
+        QuickSettingsMenu,
+        TxPowerPicker,
+        HopLimitPicker,
+        SettingsMenu,
+        NodeDetailMenu,
+        NodeModeMenu,
+        RouterFixedMenu,
+        RestoreConfirmMenu,
+        SiteCheckMenu,
+        BatteryMenu,
+#endif
 #if HAS_LORA_FEM
         LoraFemLnaToggleMenu
 #endif
@@ -80,6 +103,28 @@ class menuHandler
     static void deviceRolePicker();
     static void radioPresetPicker();
     static void txEnabledMenu();
+#ifdef RADIO_TUNING_MENU
+    static void radioTuningMenu();
+    static void tcxoDelayPicker();
+    static void agcModePicker();
+    static void rxModePicker();
+    static void radioDiagMenu();
+#endif
+#ifdef SPECTRUM_ANALYZER
+    static void spectrumConfirmMenu();
+#endif
+#ifdef LCDWIKI_EXTRAS
+    static void quickSettingsMenu();
+    static void txPowerPicker();
+    static void hopLimitPicker();
+    static void settingsMenu();
+    static void nodeDetailMenu();
+    static void nodeModeMenu();
+    static void routerFixedMenu();
+    static void restoreConfirmMenu();
+    static void siteCheckMenu();
+    static void batteryMenu();
+#endif
     static void FrequencySlotPicker();
     static void handleMenuSwitch(OLEDDisplay *display);
     static void showConfirmationBanner(const char *message, std::function<void()> onConfirm);
@@ -107,6 +152,9 @@ class menuHandler
     static void nodeListMenu();
     static void resetNodeDBMenu();
     static void BrightnessPickerMenu();
+#ifdef SCREEN_ROTATE_RUNTIME
+    static void orientationPickerMenu();
+#endif
     static void rebootMenu();
     static void shutdownMenu();
     static void NodePicker();

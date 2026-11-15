@@ -1,4 +1,7 @@
 #include "configuration.h"
+#ifdef ARCH_ESP32
+#include "esp_heap_caps.h"
+#endif
 #ifdef ARCH_PORTDUINO_WASM
 #include <emscripten.h>
 #endif
@@ -367,6 +370,21 @@ void printInfo()
     LOG_INFO("S:B:%d,%s,%s,%s", HW_VENDOR, optstr(APP_VERSION), optstr(APP_ENV), optstr(APP_REPO));
 }
 #ifndef PIO_UNIT_TESTING
+#if defined(HAS_SDCARD)
+// The SD card shares the radio's SPI bus on some boards. Until RadioLib takes the radio's
+// chip-select, that pin floats, the radio answers the card's probe and the probe logs CRC
+// errors (and can fail). Hold the radio deselected first.
+static void deselectLoraForSd()
+{
+#if defined(LORA_CS) && !defined(ARCH_PORTDUINO)
+    if (LORA_CS >= 0) {
+        pinMode(LORA_CS, OUTPUT);
+        digitalWrite(LORA_CS, HIGH);
+    }
+#endif
+}
+#endif
+
 void setup()
 {
 
@@ -828,6 +846,8 @@ void setup()
     scannerToSensorsMap(i2cScanner, ScanI2C::DeviceType::INA219, meshtastic_TelemetrySensorType_INA219);
     scannerToSensorsMap(i2cScanner, ScanI2C::DeviceType::INA3221, meshtastic_TelemetrySensorType_INA3221);
     scannerToSensorsMap(i2cScanner, ScanI2C::DeviceType::MAX17048, meshtastic_TelemetrySensorType_MAX17048);
+    if (power)
+        power->lateFuelGaugeInit(); // power->setup() ran before this scan
     scannerToSensorsMap(i2cScanner, ScanI2C::DeviceType::QMC6310U, meshtastic_TelemetrySensorType_QMC6310);
     // TODO: Types need to be added meshtastic_TelemetrySensorType_QMC6310N
     //  scannerToSensorsMap(i2cScanner, ScanI2C::DeviceType::QMC6310N, meshtastic_TelemetrySensorType_QMC6310N);
@@ -841,9 +861,12 @@ void setup()
     scannerToSensorsMap(i2cScanner, ScanI2C::DeviceType::MAX30102, meshtastic_TelemetrySensorType_MAX30102);
 #endif
 
-#ifdef HAS_SDCARD
+#if defined(HAS_SDCARD) && !defined(SDCARD_EXCLUSIVE_WITH_BLE_WIFI)
+    deselectLoraForSd();
     setupSDCard();
 #endif
+    // Boards that define SDCARD_EXCLUSIVE_WITH_BLE_WIFI mount the card later instead, once
+    // config is loaded - see the SD gate after nodeDB is constructed.
 
     // Hello
     printInfo();
@@ -874,6 +897,42 @@ void setup()
     // Config is loaded now, and Bluetooth has not been initialized yet. If the
     // saved config will keep Bluetooth inactive, return its reserved memory early.
     esp32ReleaseBluetoothMemoryIfUnused();
+#endif
+
+#if defined(HAS_SDCARD) && defined(SDCARD_EXCLUSIVE_WITH_BLE_WIFI)
+    // SD and Bluetooth are mutually exclusive on this board - there is not enough
+    // 8-bit DRAM for both, and it is not close. Measured on the LCDWIKI 2.8 variant:
+    //
+    //   pool at start of setup()          124,608 bytes of MALLOC_CAP_8BIT
+    //   mounting the SD card                -30,408
+    //   Meshtastic core, UI, radio, modules -71,172
+    //   left when NimBLE initialises          23,028   <- NimBLE needs more than this
+    //
+    // and it aborts in lock_init_generic creating a mutex, which shows up as a reboot
+    // loop the moment Bluetooth is switched on. Note that "free heap" reads ~64 KB at
+    // that point and is misleading: ~41 KB of it is IRAM handed to the heap, which can
+    // never satisfy a byte-addressable allocation.
+    //
+    // Wi-Fi is the same squeeze, and Meshtastic already makes Wi-Fi and BLE mutually
+    // exclusive on ESP32 (main-esp32.cpp: BLE only starts when Wi-Fi is unavailable), so
+    // gating on Bluetooth alone would quietly mount the card alongside Wi-Fi instead.
+    //
+    // So the card follows both: neither radio up -> card mounted and the whole of it is
+    // available for maps; either one up -> card skipped and the map frame says so. Maps
+    // are an offline feature, so a node on Wi-Fi is not the case that wants them. This
+    // runs here rather than earlier in setup() because it needs config, which is only
+    // loaded once nodeDB exists, immediately above.
+    if (!config.bluetooth.enabled && !config.network.wifi_enabled) {
+        const uint32_t before8 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+        deselectLoraForSd();
+        setupSDCard();
+        LOG_INFO("SD mounted (wifi=%d bt=%d): 8bit %u -> %u, largest8 now %u",
+                 (int)config.network.wifi_enabled, (int)config.bluetooth.enabled, before8,
+                 heap_caps_get_free_size(MALLOC_CAP_8BIT), heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    } else {
+        LOG_INFO("SD skipped: %s is on and they cannot both fit in DRAM",
+                 config.network.wifi_enabled ? "Wi-Fi" : "Bluetooth");
+    }
 #endif
 
     // Initialize transmit history to persist broadcast throttle timers across reboots

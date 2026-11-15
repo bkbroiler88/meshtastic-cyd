@@ -29,8 +29,18 @@
 #endif
 #include "mesh/MeshTypes.h"
 #include "mesh/RadioLibInterface.h"
+#include "mesh/RadioTuning.h"
+#include "modules/SpectrumModule.h"
+#if defined(SPECTRUM_ANALYZER)
+#define HAS_SPECTRUM_MENU 1
+#else
+#define HAS_SPECTRUM_MENU 0
+#endif
 #include "modules/AdminModule.h"
 #include "modules/CannedMessageModule.h"
+#include "modules/Telemetry/DeviceTelemetry.h"
+#include "gps/GeoCoord.h"
+#include "gps/RTC.h"
 #if !MESHTASTIC_EXCLUDE_MQTT
 #include "mqtt/MQTT.h"
 #endif
@@ -44,6 +54,22 @@
 #include "modules/WaypointModule.h"
 #if !MESHTASTIC_EXCLUDE_WAYPOINT
 #include "WaypointStore.h"
+#ifdef LCDWIKI_EXTRAS
+#include "FSCommon.h"
+#include "SPILock.h"
+#include "SafeFile.h"
+#include "PowerStatus.h"
+#include "TypeConversions.h"
+#include "airtime.h"
+#include "concurrency/LockGuard.h"
+#if !MESHTASTIC_EXCLUDE_I2C && __has_include(<Adafruit_MAX1704X.h>)
+#include "modules/Telemetry/Sensor/MAX17048Sensor.h"
+#define LCDWIKI_HAS_GAUGE_RATE 1
+// TelemetrySensor.h only declares this when the environment/air-quality modules are built; main.cpp
+// defines it whenever I2C is, which the 2.8" relies on (it excludes the environment module).
+extern std::pair<uint8_t, TwoWire *> nodeTelemetrySensorsMap[_meshtastic_TelemetrySensorType_MAX + 1];
+#endif
+#endif
 #endif
 #include <algorithm>
 #include <array>
@@ -186,6 +212,12 @@ void menuHandler::loraMenu()
 {
     static const char *optionsArray[] = {
         "Back",    "Device Role", "Radio Preset", "Frequency Slot", "LoRa Region", "Transmit Enabled",
+#ifdef RADIO_TUNING_MENU
+        "Radio Tuning",
+#endif
+#if HAS_SPECTRUM_MENU
+        "Spectrum",
+#endif
 #if HAS_LORA_FEM
         "FEM LNA",
 #endif
@@ -199,17 +231,24 @@ void menuHandler::loraMenu()
         FrequencySlot = 3,
         LoraPicker = 4,
         TxEnabled = 5,
-#if HAS_LORA_FEM
-        LoraFemLna = 6
+#ifdef RADIO_TUNING_MENU
+        RadioTuning,
 #endif
+#if HAS_SPECTRUM_MENU
+        Spectrum,
+#endif
+#if HAS_LORA_FEM
+        LoraFemLna,
+#endif
+        OptionCount
     };
     BannerOverlayOptions bannerOptions;
     bannerOptions.message = "LoRa Actions";
     bannerOptions.optionsArrayPtr = optionsArray;
 #if HAS_LORA_FEM
-    bannerOptions.optionsCount = loraFEMInterface.isLnaCanControl() ? 7 : 6;
+    bannerOptions.optionsCount = loraFEMInterface.isLnaCanControl() ? OptionCount : OptionCount - 1;
 #else
-    bannerOptions.optionsCount = 6;
+    bannerOptions.optionsCount = OptionCount;
 #endif
     bannerOptions.bannerCallback = [](int selected) -> void {
         if (selected == Back) {
@@ -225,6 +264,16 @@ void menuHandler::loraMenu()
         } else if (selected == TxEnabled) {
             menuHandler::menuQueue = menuHandler::TXEnabledMenu;
         }
+#ifdef RADIO_TUNING_MENU
+        else if (selected == RadioTuning) {
+            menuHandler::menuQueue = menuHandler::RadioTuningMenu;
+        }
+#endif
+#if HAS_SPECTRUM_MENU
+        else if (selected == Spectrum) {
+            menuHandler::menuQueue = menuHandler::SpectrumConfirm; // opened once this banner has closed
+        }
+#endif
 #if HAS_LORA_FEM
         else if (selected == LoraFemLna) {
             menuHandler::menuQueue = menuHandler::LoraFemLnaToggleMenu;
@@ -233,6 +282,782 @@ void menuHandler::loraMenu()
     };
     screen->showOverlayBanner(bannerOptions);
 }
+
+#ifdef RADIO_TUNING_MENU
+// LoRa Actions > Radio Tuning: three radio knobs kept in NVS by radiotune, each shown with its
+// current value and opening its own picker.
+void menuHandler::radioTuningMenu()
+{
+    static const char *const agcNames[] = {"When Idle", "Every Minute", "Daily Only"};
+    static char tcxoLine[32];
+    static char agcLine[32];
+    static char rxLine[32];
+    snprintf(tcxoLine, sizeof(tcxoLine), "TCXO Start-up: %u ms", (unsigned)((radiotune::tcxoDelayUs() + 500) / 1000));
+    snprintf(agcLine, sizeof(agcLine), "AGC Reset: %s", agcNames[(uint8_t)radiotune::agcMode()]);
+    snprintf(rxLine, sizeof(rxLine), "Receive: %s", radiotune::continuousRx() ? "Continuous" : "Power Saving");
+
+    static const char *optionsArray[] = {"Back", tcxoLine, agcLine, rxLine, "Diagnostics"};
+    enum optionsNumbers { Back = 0, Tcxo = 1, Agc = 2, Rx = 3, Diag = 4 };
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Radio Tuning";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 5;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == Diag) {
+            menuHandler::menuQueue = menuHandler::RadioDiagMenu;
+        } else if (selected == Tcxo) {
+            menuHandler::menuQueue = menuHandler::TcxoDelayPicker;
+        } else if (selected == Agc) {
+            menuHandler::menuQueue = menuHandler::AgcModePicker;
+        } else if (selected == Rx) {
+            menuHandler::menuQueue = menuHandler::RxModePicker;
+        } else {
+            menuHandler::menuQueue = menuHandler::LoraMenu;
+            screen->runNow();
+        }
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+void menuHandler::tcxoDelayPicker()
+{
+    static const char *optionsArray[] = {"Back", "1 ms (upstream)", "2 ms", "5 ms (2.8.0)", "10 ms"};
+    static const uint32_t delaysUs[] = {0, 1000, 2000, 5000, 10000};
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "TCXO Start-up";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 5;
+    bannerOptions.InitialSelected = 3;
+    for (int8_t i = 1; i < 5; i++)
+        if (delaysUs[i] == radiotune::tcxoDelayUs())
+            bannerOptions.InitialSelected = i;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected < 1 || selected > 4 || delaysUs[selected] == radiotune::tcxoDelayUs()) {
+            menuHandler::menuQueue = menuHandler::RadioTuningMenu;
+            screen->runNow();
+            return;
+        }
+        radiotune::setTcxoDelayUs(delaysUs[selected]);
+        // Programmed after begin(), so it only takes effect when the radio restarts.
+        menuHandler::showConfirmationBanner("Reboot to apply?", []() {
+            IF_SCREEN(screen->showSimpleBanner("Rebooting...", 0));
+            rebootAtMsec = Time::timerEndsAtMillis(DEFAULT_REBOOT_SECONDS * 1000);
+        });
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+void menuHandler::agcModePicker()
+{
+    static const char *optionsArray[] = {"Back", "When Idle", "Every Minute", "Daily Only"};
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "AGC Reset";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 4;
+    bannerOptions.InitialSelected = 1 + (uint8_t)radiotune::agcMode();
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected >= 1 && selected <= 3)
+            radiotune::setAgcMode((radiotune::AgcMode)(selected - 1)); // read on every maintenance tick
+        menuHandler::menuQueue = menuHandler::RadioTuningMenu;
+        screen->runNow();
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+void menuHandler::rxModePicker()
+{
+    static const char *optionsArray[] = {"Back", "Power Saving", "Continuous"};
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Receive";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 3;
+    bannerOptions.InitialSelected = radiotune::continuousRx() ? 2 : 1;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == 1 || selected == 2) {
+            const bool wanted = (selected == 2);
+            if (wanted != radiotune::continuousRx()) {
+                radiotune::setContinuousRx(wanted);
+                // Restart RX in the new mode now rather than at the next send or receive.
+                if (RadioLibInterface::instance)
+                    RadioLibInterface::instance->reconfigure();
+            }
+        }
+        menuHandler::menuQueue = menuHandler::RadioTuningMenu;
+        screen->runNow();
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+// Radio Tuning > Diagnostics: what the SX126x reported after each TX and at each standby failure /
+// re-init. The E22's external PA has no read-back; PA ramp here is the chip's own PA stage.
+void menuHandler::radioDiagMenu()
+{
+    static char message[200];
+    const radiotune::ChipStats &st = radiotune::chipStats();
+    const radiotune::ChipSnapshot &f = radiotune::lastFaultSnapshot();
+    int n = snprintf(message, sizeof(message), "Radio Diagnostics\nTX %lu  PA ramp err %lu\nStandby fail %lu  BUSY stuck %lu\nXOSC err %lu  seen 0x%04x\nAt boot 0x%04x",
+                     (unsigned long)st.txDone, (unsigned long)st.paRampErr, (unsigned long)st.standbyFail,
+                     (unsigned long)st.busyStuck, (unsigned long)st.xoscErr, st.errorsSeen, st.bootErrors);
+    if (f.atMs && n > 0 && n < (int)sizeof(message)) {
+        snprintf(message + n, sizeof(message) - n, "\nLast fault %lus ago: %s\n%s busy=%d err=0x%04x",
+                 (unsigned long)((Time::getMillis() - f.atMs) / 1000), f.where,
+                 f.answered ? radiotune::chipModeName(f.status) : "no answer", f.busyHigh, f.errors);
+    }
+
+    static const char *optionsArray[] = {"Back", "Clear"};
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = message;
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 2;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == 1) {
+            if (RadioLibInterface::instance) // read + clear the chip's latched flags too
+                RadioLibInterface::instance->captureChipDiag("clear", radiotune::SnapKind::Boot);
+            radiotune::clearChipStats();
+        }
+        menuHandler::menuQueue = menuHandler::RadioTuningMenu;
+        screen->runNow();
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+#endif
+
+#ifdef SPECTRUM_ANALYZER
+// LoRa Actions > Spectrum. The analyzer needs the radio to itself, so the mesh stops until Exit to Mesh.
+void menuHandler::spectrumConfirmMenu()
+{
+#if HAS_SPECTRUM_MENU
+    showConfirmationBanner("Spectrum pauses the mesh.\nStart?", []() {
+        if (spectrumModule)
+            spectrumModule->start();
+        else
+            screen->showSimpleBanner("Spectrum unavailable", 2000);
+    });
+#endif
+}
+#endif
+
+#ifdef LCDWIKI_EXTRAS
+// Home long-press > Quick Settings: the handful of settings changed most often, each showing its
+// current value and opening a picker that returns here.
+void menuHandler::quickSettingsMenu()
+{
+    static char txLine[28];
+    static char hopLine[24];
+    static char btLine[24];
+    if (config.lora.tx_power == 0)
+        snprintf(txLine, sizeof(txLine), "TX Power: Max");
+    else
+        snprintf(txLine, sizeof(txLine), "TX Power: %d dBm", (int)config.lora.tx_power);
+    snprintf(hopLine, sizeof(hopLine), "Hop Limit: %u", (unsigned)(config.lora.hop_limit ? config.lora.hop_limit : 3));
+    snprintf(btLine, sizeof(btLine), "Bluetooth: %s", config.bluetooth.enabled ? "On" : "Off");
+
+    static const char *optionsArray[] = {"Back", "Brightness", txLine, hopLine, btLine};
+    enum optionsNumbers { Back = 0, Brightness, TxPower, HopLimit, Bluetooth };
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Quick Settings";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 5;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == Brightness)
+            menuHandler::menuQueue = menuHandler::BrightnessPicker;
+        else if (selected == TxPower)
+            menuHandler::menuQueue = menuHandler::TxPowerPicker;
+        else if (selected == HopLimit)
+            menuHandler::menuQueue = menuHandler::HopLimitPicker;
+        else if (selected == Bluetooth)
+            menuHandler::menuQueue = menuHandler::BluetoothToggleMenu;
+        else
+            return;
+        screen->runNow();
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+// Antenna power. 0 is the firmware default: the most the region and the board's PA allow.
+void menuHandler::txPowerPicker()
+{
+    static const char *optionsArray[] = {"Back", "Max (default)", "27 dBm", "24 dBm", "20 dBm", "17 dBm", "14 dBm", "10 dBm"};
+    static const int8_t levels[] = {0, 0, 27, 24, 20, 17, 14, 10};
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "TX Power";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 8;
+    bannerOptions.InitialSelected = 1;
+    for (int i = 2; i < 8; i++)
+        if (levels[i] == config.lora.tx_power)
+            bannerOptions.InitialSelected = i;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected >= 1 && selected < 8 && config.lora.tx_power != levels[selected]) {
+            config.lora.tx_power = levels[selected];
+            service->reloadConfig(SEGMENT_CONFIG);
+        }
+        menuHandler::menuQueue = menuHandler::QuickSettingsMenu;
+        screen->runNow();
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+void menuHandler::hopLimitPicker()
+{
+    static const char *optionsArray[] = {"Back", "1", "2", "3 (default)", "4", "5", "6", "7"};
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Hop Limit";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 8;
+    const uint32_t current = config.lora.hop_limit ? config.lora.hop_limit : 3;
+    bannerOptions.InitialSelected = (current >= 1 && current <= 7) ? (int)current : 3;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected >= 1 && selected <= 7 && config.lora.hop_limit != (uint32_t)selected) {
+            config.lora.hop_limit = selected;
+            service->reloadConfig(SEGMENT_CONFIG);
+        }
+        menuHandler::menuQueue = menuHandler::QuickSettingsMenu;
+        screen->runNow();
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+#if HAS_COLOR_KEYBOARD && !MESHTASTIC_EXCLUDE_CANNEDMESSAGES
+// Name edits go through AdminModule like a phone's set_owner, so the change is saved and
+// announced the same way. Copying owner keeps every other field as it is.
+static void saveOwnerName(const String &text, bool shortName)
+{
+    String name = text;
+    name.trim();
+    if (!name.length() || !adminModule)
+        return;
+    meshtastic_User u = owner;
+    if (shortName) {
+        strncpy(u.short_name, name.c_str(), sizeof(u.short_name) - 1);
+        u.short_name[sizeof(u.short_name) - 1] = '\0';
+    } else {
+        strncpy(u.long_name, name.c_str(), sizeof(u.long_name) - 1);
+        u.long_name[sizeof(u.long_name) - 1] = '\0';
+    }
+    adminModule->setOwnerLocally(u);
+    screen->showSimpleBanner(shortName ? "Short name saved" : "Name saved", 2000);
+}
+#endif
+
+// --- Hiker / Router modes ----------------------------------------------------------------
+// Router: a well-placed relay. Router role, Bluetooth off, screen times out, position sent
+// rarely. The GPS keeps running on a long update interval - it is also what sets the clock.
+// Hiker: everything as it was before Router mode, kept in a small snapshot file.
+namespace
+{
+struct HikerSnapshot {
+    uint32_t magic;
+    uint8_t role, rebroadcastMode;
+    uint8_t smartBroadcast, bluetooth, fixedPosition, unmessagable, hasUnmessagable, reserved;
+    uint32_t gpsUpdateInterval, positionBroadcastSecs, screenOnSecs, telemetryInterval;
+};
+constexpr uint32_t kHikerMagic = 0x484b5231; // "HKR1"
+constexpr const char *kHikerPath = "/prefs/hikermode";
+constexpr uint32_t kRouterGpsIntervalS = 60 * 60;          // GPS still runs: hourly keeps the clock true
+constexpr uint32_t kRouterPositionSecs = 12 * 60 * 60;     // a router does not move
+constexpr uint32_t kRouterScreenOnSecs = 15;
+
+bool isRouterRole()
+{
+    return config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
+           config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE;
+}
+
+void saveHikerSnapshot()
+{
+#ifdef FSCom
+    HikerSnapshot s = {};
+    s.magic = kHikerMagic;
+    s.role = (uint8_t)config.device.role;
+    s.rebroadcastMode = (uint8_t)config.device.rebroadcast_mode;
+    s.smartBroadcast = config.position.position_broadcast_smart_enabled;
+    s.bluetooth = config.bluetooth.enabled;
+    s.fixedPosition = config.position.fixed_position;
+    s.unmessagable = owner.is_unmessagable;
+    s.hasUnmessagable = owner.has_is_unmessagable;
+    s.gpsUpdateInterval = config.position.gps_update_interval;
+    s.positionBroadcastSecs = config.position.position_broadcast_secs;
+    s.screenOnSecs = config.display.screen_on_secs;
+    s.telemetryInterval = moduleConfig.telemetry.device_update_interval;
+    {
+        concurrency::LockGuard g(spiLock);
+        FSCom.mkdir("/prefs");
+    }
+    auto sf = SafeFile(kHikerPath, true);
+    sf.write(reinterpret_cast<uint8_t *>(&s), sizeof(s));
+    sf.close();
+#endif
+}
+
+bool loadHikerSnapshot(HikerSnapshot &s)
+{
+#ifdef FSCom
+    concurrency::LockGuard g(spiLock);
+    auto f = FSCom.open(kHikerPath, FILE_O_READ);
+    if (!f)
+        return false;
+    const bool ok = f.read(reinterpret_cast<uint8_t *>(&s), sizeof(s)) == sizeof(s);
+    f.close();
+    return ok && s.magic == kHikerMagic;
+#else
+    return false;
+#endif
+}
+
+void saveAndReboot(const char *msg)
+{
+    nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_NODEDATABASE);
+    screen->showSimpleBanner(msg, 0); // stays up until the reboot
+    rebootAtMsec = Time::timerEndsAtMillis(3000);
+}
+
+void applyRouterMode(meshtastic_Config_DeviceConfig_Role role, bool fixHere)
+{
+    if (!isRouterRole())
+        saveHikerSnapshot(); // only when leaving Hiker, so Router -> Router keeps the original
+    config.device.role = role;
+    nodeDB->installRoleDefaults(role); // the role's own intervals and owner flags first
+    if (config.device.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_NONE)
+        config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    config.position.gps_update_interval = kRouterGpsIntervalS;
+    config.position.position_broadcast_secs = kRouterPositionSecs;
+    config.position.position_broadcast_smart_enabled = false;
+    config.bluetooth.enabled = false;
+    config.display.screen_on_secs = kRouterScreenOnSecs;
+    if (fixHere) {
+        meshtastic_PositionLite lite;
+        if (nodeDB->copyNodePosition(nodeDB->getNodeNum(), lite) && (lite.latitude_i || lite.longitude_i)) {
+            meshtastic_Position p = TypeConversions::ConvertToPosition(lite);
+            nodeDB->updatePosition(nodeDB->getNodeNum(), p, RX_SRC_LOCAL);
+            nodeDB->setLocalPosition(p);
+            config.position.fixed_position = true;
+        }
+    }
+    saveAndReboot(role == meshtastic_Config_DeviceConfig_Role_ROUTER ? "Router mode: rebooting" : "Router Late mode: rebooting");
+}
+
+void applyHikerMode()
+{
+    HikerSnapshot s;
+    if (!loadHikerSnapshot(s)) {
+        s = {};
+        s.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+        s.rebroadcastMode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+        s.smartBroadcast = true;
+        s.bluetooth = true;
+        s.gpsUpdateInterval = 2 * 60;
+        s.positionBroadcastSecs = 60 * 60;
+        s.telemetryInterval = 60 * 60;
+    }
+    config.device.role = (meshtastic_Config_DeviceConfig_Role)s.role;
+    config.device.rebroadcast_mode = (meshtastic_Config_DeviceConfig_RebroadcastMode)s.rebroadcastMode;
+    config.position.position_broadcast_smart_enabled = s.smartBroadcast;
+    config.bluetooth.enabled = s.bluetooth;
+    config.position.gps_update_interval = s.gpsUpdateInterval;
+    config.position.position_broadcast_secs = s.positionBroadcastSecs;
+    config.display.screen_on_secs = s.screenOnSecs;
+    moduleConfig.telemetry.device_update_interval = s.telemetryInterval;
+    owner.has_is_unmessagable = s.hasUnmessagable;
+    owner.is_unmessagable = s.unmessagable;
+    if (!s.fixedPosition && config.position.fixed_position) {
+        nodeDB->clearLocalPosition();
+        config.position.fixed_position = false;
+    }
+    saveAndReboot("Hiker mode: rebooting");
+}
+
+meshtastic_Config_DeviceConfig_Role pendingRouterRole = meshtastic_Config_DeviceConfig_Role_ROUTER;
+} // namespace
+
+void menuHandler::nodeModeMenu()
+{
+    static const char *optionsArray[] = {"Back", "Hiker", "Router", "Router Late"};
+    enum { Back = 0, Hiker, Router, RouterLate };
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Mode";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 4;
+    bannerOptions.InitialSelected = config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER        ? Router
+                                    : config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE ? RouterLate
+                                                                                                             : Hiker;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == Hiker) {
+            if (isRouterRole())
+                applyHikerMode();
+        } else if (selected == Router || selected == RouterLate) {
+            pendingRouterRole = selected == Router ? meshtastic_Config_DeviceConfig_Role_ROUTER
+                                                   : meshtastic_Config_DeviceConfig_Role_ROUTER_LATE;
+            menuHandler::menuQueue = menuHandler::RouterFixedMenu;
+            screen->runNow();
+        }
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+// A placed router should broadcast where it actually is, not a slightly wandering fix
+void menuHandler::routerFixedMenu()
+{
+    static const char *optionsArray[] = {"Back", "Fix position here", "Keep using GPS"};
+    enum { Back = 0, FixHere, KeepGps };
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Router position";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 3;
+    bannerOptions.InitialSelected = FixHere;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == FixHere || selected == KeepGps)
+            applyRouterMode(pendingRouterRole, selected == FixHere);
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+void menuHandler::restoreConfirmMenu()
+{
+    showConfirmationBanner("Restore settings, channels\nand keys from SD? Reboots.", []() {
+        if (nodeDB->restorePreferences(meshtastic_AdminMessage_BackupLocation_SD,
+                                       SEGMENT_DEVICESTATE | SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_CHANNELS)) {
+            screen->showSimpleBanner("Restored: rebooting", 0);
+            rebootAtMsec = Time::timerEndsAtMillis(3000);
+        } else {
+            screen->showSimpleBanner(config.bluetooth.enabled ? "SD needs Bluetooth off" : "No backup on the SD card", 3000);
+        }
+    });
+}
+
+// System > Site Check: is this a good place to leave a router? Who it hears directly and how
+// well, how busy the channel is, and the noise floor. Refresh re-reads everything.
+void menuHandler::siteCheckMenu()
+{
+    static char message[320];
+    size_t len = 0;
+    auto line = [&](const char *text) {
+        if (len < sizeof(message) - 1)
+            len += snprintf(message + len, sizeof(message) - len, "%s%s", len ? "\n" : "", text);
+    };
+    char buf[64];
+
+    // Nodes heard in the last 15 minutes (all heard nodes if the clock is not set yet)
+    constexpr uint32_t kWindowS = 15 * 60;
+    const uint32_t now = getTime();
+    const bool timeKnown = now > 1600000000;
+    const NodeNum me = nodeDB->getNodeNum();
+    struct Best {
+        NodeNum num;
+        float snr;
+        uint32_t ago;
+    } best[4] = {};
+    uint8_t nBest = 0;
+    unsigned heard = 0, direct = 0;
+    for (size_t i = 0; i < nodeDB->getNumMeshNodes(); i++) {
+        const meshtastic_NodeInfoLite *n = nodeDB->getMeshNodeByIndex(i);
+        if (!n || n->num == me || !n->last_heard)
+            continue;
+        if (timeKnown && (now < n->last_heard || now - n->last_heard > kWindowS))
+            continue;
+        heard++;
+        if (!(n->has_hops_away && n->hops_away == 0))
+            continue;
+        direct++;
+        const float snr = n->snr != 0.0f ? n->snr : n->snr_q4 / 4.0f;
+        const uint32_t ago = (timeKnown && now >= n->last_heard) ? now - n->last_heard : 0;
+        // keep the four strongest direct neighbours, best first
+        uint8_t at = nBest < 4 ? nBest++ : 4;
+        while (at > 0 && best[at - 1].snr < snr) {
+            if (at < 4)
+                best[at] = best[at - 1];
+            at--;
+        }
+        if (at < 4)
+            best[at] = {n->num, snr, ago};
+    }
+
+    const float bestSnr = nBest ? best[0].snr : -99.0f;
+    const char *verdict = !heard                         ? "Poor: hears no one"
+                          : !direct                      ? "Poor: no direct nodes"
+                          : (direct >= 3 && bestSnr >= 0) ? "Good spot"
+                                                         : "Fair spot";
+    line(verdict);
+    snprintf(buf, sizeof(buf), "%u heard, %u direct (%s)", heard, direct, timeKnown ? "15 min" : "all");
+    line(buf);
+    for (uint8_t i = 0; i < nBest; i++) {
+        const meshtastic_NodeInfoLite *n = nodeDB->getMeshNode(best[i].num);
+        const char *name = (n && n->short_name[0]) ? n->short_name : "????";
+        if (best[i].ago)
+            snprintf(buf, sizeof(buf), " %-4s SNR %5.1f  %lum", name, best[i].snr, (unsigned long)(best[i].ago / 60));
+        else
+            snprintf(buf, sizeof(buf), " %-4s SNR %5.1f", name, best[i].snr);
+        line(buf);
+    }
+    if (airTime) {
+        snprintf(buf, sizeof(buf), "Channel busy %.0f%%, our TX %.1f%%", airTime->channelUtilizationPercent(),
+                 airTime->utilizationTXPercent());
+        line(buf);
+    }
+    if (RadioLibInterface::instance) {
+        snprintf(buf, sizeof(buf), "Noise floor %ld dBm", (long)RadioLibInterface::instance->getNoiseFloor());
+        line(buf);
+    }
+
+    static const char *optionsArray[] = {"Back", "Refresh"};
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = message;
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 2;
+    bannerOptions.InitialSelected = 1;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == 1) {
+            menuHandler::menuQueue = menuHandler::SiteCheckMenu;
+            screen->runNow();
+        }
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+// System > Battery: charge, voltage, and - with a MAX17048 fuel gauge - time left or to full
+// from the gauge's measured charge rate.
+void menuHandler::batteryMenu()
+{
+    static char message[200];
+    size_t len = 0;
+    auto line = [&](const char *text) {
+        if (len < sizeof(message) - 1)
+            len += snprintf(message + len, sizeof(message) - len, "%s%s", len ? "\n" : "", text);
+    };
+    char buf[64];
+
+    if (!powerStatus || !powerStatus->getHasBattery()) {
+        line("No battery reading");
+    } else {
+        const unsigned pct = powerStatus->getBatteryChargePercent();
+        const int mv = powerStatus->getBatteryVoltageMv();
+        snprintf(buf, sizeof(buf), "%u%%  %d.%02d V", pct, mv / 1000, (mv % 1000) / 10);
+        line(buf);
+        line(powerStatus->getIsCharging() ? "Charging" : powerStatus->getHasUSB() ? "External power" : "On battery");
+#ifdef LCDWIKI_HAS_GAUGE_RATE
+        if (nodeTelemetrySensorsMap[meshtastic_TelemetrySensorType_MAX17048].first != 0) {
+            const float rate = MAX17048Singleton::GetInstance()->chargeRate(); // % per hour, + charging
+            auto hm = [](float hours, char *out, size_t n) {
+                const unsigned long mins = (unsigned long)(hours * 60.0f + 0.5f);
+                snprintf(out, n, "%luh %02lum", mins / 60, mins % 60);
+            };
+            char t[16];
+            if (rate < -0.2f) {
+                hm(pct / -rate, t, sizeof(t));
+                snprintf(buf, sizeof(buf), "About %s left", t);
+            } else if (rate > 0.2f && pct < 100) {
+                hm((100 - pct) / rate, t, sizeof(t));
+                snprintf(buf, sizeof(buf), "Full in about %s", t);
+            } else {
+                snprintf(buf, sizeof(buf), "Rate settling...");
+            }
+            line(buf);
+            snprintf(buf, sizeof(buf), "Rate %+.1f%%/h (gauge)", rate);
+            line(buf);
+        }
+#endif
+    }
+
+    static const char *optionsArray[] = {"Back", "Refresh"};
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = message;
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 2;
+    bannerOptions.InitialSelected = 1;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == 1) {
+            menuHandler::menuQueue = menuHandler::BatteryMenu;
+            screen->runNow();
+        }
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+// System > Settings: on-device settings that otherwise need the app or the CLI.
+void menuHandler::settingsMenu()
+{
+    static char modeLine[24];
+    snprintf(modeLine, sizeof(modeLine), "Mode: %s",
+             config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER        ? "Router"
+             : config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE ? "Router Late"
+                                                                                      : "Hiker");
+    static const char *optionsArray[] = {"Back", "Long Name", "Short Name", modeLine, "Backup to SD", "Restore from SD"};
+    enum optionsNumbers { Back = 0, LongName, ShortName, Mode, BackupSd, RestoreSd };
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Settings";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 6;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == Mode) {
+            menuHandler::menuQueue = menuHandler::NodeModeMenu;
+            screen->runNow();
+            return;
+        }
+        if (selected == BackupSd) {
+            if (config.bluetooth.enabled)
+                screen->showSimpleBanner("SD needs Bluetooth off", 3000);
+            else if (nodeDB->backupPreferences(meshtastic_AdminMessage_BackupLocation_SD))
+                screen->showSimpleBanner("Saved to SD:\n/meshtastic/backup.proto", 3000);
+            else
+                screen->showSimpleBanner("Backup failed: no SD card?", 3000);
+            return;
+        }
+        if (selected == RestoreSd) {
+            menuHandler::menuQueue = menuHandler::RestoreConfirmMenu;
+            screen->runNow();
+            return;
+        }
+#if HAS_COLOR_KEYBOARD && !MESHTASTIC_EXCLUDE_CANNEDMESSAGES
+        if (!cannedMessageModule)
+            return;
+        if (selected == LongName) {
+            cannedMessageModule->LaunchTextEdit("Long name", owner.long_name, sizeof(owner.long_name) - 1,
+                                                [](const String &t) { saveOwnerName(t, false); });
+        } else if (selected == ShortName) {
+            cannedMessageModule->LaunchTextEdit("Short name (4)", owner.short_name, sizeof(owner.short_name) - 1,
+                                                [](const String &t) { saveOwnerName(t, true); });
+        }
+#endif
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+// Node Actions > Details: what we know about one node, with the requests that refresh it.
+// Replies update the node DB; reopen Details to see them.
+void menuHandler::nodeDetailMenu()
+{
+    const meshtastic_NodeInfoLite *n = nodeDB->getMeshNode(menuHandler::pickedNodeNum);
+    if (!n)
+        return;
+    static char message[300];
+    size_t len = 0;
+    auto line = [&](const char *text) {
+        if (len < sizeof(message) - 1)
+            len += snprintf(message + len, sizeof(message) - len, "%s%s", len ? "\n" : "", text);
+    };
+    char buf[64];
+
+    if (nodeInfoLiteHasUser(n) && n->long_name[0])
+        snprintf(buf, sizeof(buf), "%s (%s)", n->long_name, n->short_name);
+    else
+        snprintf(buf, sizeof(buf), "!%08x", (unsigned)n->num);
+    line(buf);
+
+    const uint32_t now = getTime();
+    if (n->last_heard && now >= n->last_heard) {
+        const uint32_t ago = now - n->last_heard;
+        if (ago < 60)
+            snprintf(buf, sizeof(buf), "Heard just now");
+        else if (ago < 3600)
+            snprintf(buf, sizeof(buf), "Heard %lum ago", (unsigned long)(ago / 60));
+        else if (ago < 86400)
+            snprintf(buf, sizeof(buf), "Heard %luh ago", (unsigned long)(ago / 3600));
+        else
+            snprintf(buf, sizeof(buf), "Heard %lud ago", (unsigned long)(ago / 86400));
+    } else {
+        snprintf(buf, sizeof(buf), "Not heard yet");
+    }
+    line(buf);
+
+    if (n->has_hops_away && n->hops_away == 0) {
+        const float snr = n->snr != 0.0f ? n->snr : n->snr_q4 / 4.0f;
+        snprintf(buf, sizeof(buf), "Direct, SNR %.1f dB", snr);
+    } else if (n->has_hops_away) {
+        snprintf(buf, sizeof(buf), "%u hop%s away", (unsigned)n->hops_away, n->hops_away == 1 ? "" : "s");
+    } else {
+        snprintf(buf, sizeof(buf), "Hops unknown");
+    }
+    line(buf);
+
+    meshtastic_PositionLite theirs, ours;
+    const bool haveTheirs = nodeDB->hasValidPosition(n) && nodeDB->copyNodePosition(n->num, theirs);
+    const bool haveOurs = nodeDB->copyNodePosition(nodeDB->getNodeNum(), ours) && (ours.latitude_i || ours.longitude_i);
+    if (haveTheirs && haveOurs) {
+        const double tLat = theirs.latitude_i * 1e-7, tLon = theirs.longitude_i * 1e-7;
+        const double oLat = ours.latitude_i * 1e-7, oLon = ours.longitude_i * 1e-7;
+        const float m = GeoCoord::latLongToMeter(oLat, oLon, tLat, tLon);
+        float deg = GeoCoord::bearing(oLat, oLon, tLat, tLon) * 180.0f / (float)M_PI;
+        if (deg < 0)
+            deg += 360.0f;
+        static const char *const compass[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+        const char *dir = compass[((int)((deg + 22.5f) / 45.0f)) % 8];
+        if (config.display.units == meshtastic_Config_DisplayConfig_DisplayUnits_IMPERIAL)
+            snprintf(buf, sizeof(buf), "%.1f mi %s", m / 1609.34f, dir);
+        else
+            snprintf(buf, sizeof(buf), "%.1f km %s", m / 1000.0f, dir);
+    } else if (haveTheirs) {
+        snprintf(buf, sizeof(buf), "Position known (ours is not)");
+    } else {
+        snprintf(buf, sizeof(buf), "No position");
+    }
+    line(buf);
+
+    meshtastic_DeviceMetrics dm;
+    if (nodeDB->copyNodeTelemetry(n->num, dm) && (dm.has_battery_level || dm.has_voltage || dm.has_uptime_seconds)) {
+        char bat[24] = "", up[24] = "";
+        if (dm.has_battery_level)
+            snprintf(bat, sizeof(bat), dm.battery_level > 100 ? "Powered" : "Bat %u%%", (unsigned)dm.battery_level);
+        if (dm.has_uptime_seconds) {
+            const uint32_t u = dm.uptime_seconds;
+            if (u >= 86400)
+                snprintf(up, sizeof(up), "up %lud %luh", (unsigned long)(u / 86400), (unsigned long)((u % 86400) / 3600));
+            else
+                snprintf(up, sizeof(up), "up %luh %lum", (unsigned long)(u / 3600), (unsigned long)((u % 3600) / 60));
+        }
+        snprintf(buf, sizeof(buf), "%s%s%s", bat, (bat[0] && up[0]) ? ", " : "", up);
+        line(buf);
+    } else {
+        line("No telemetry");
+    }
+    line(n->public_key.size == 32 ? "Key: yes (private DMs)" : "Key: not yet");
+
+    const bool ignored = nodeInfoLiteIsIgnored(n);
+    static const char *optionsArray[] = {"Back", "Request Position", "Request Telemetry", "Trace Route", "Ignore Node"};
+    optionsArray[4] = ignored ? "Unignore Node" : "Ignore Node";
+    enum optionsNumbers { Back = 0, ReqPosition, ReqTelemetry, Trace, Ignore };
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = message;
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 5;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        const NodeNum num = menuHandler::pickedNodeNum;
+        if (selected == ReqPosition) {
+            // Sends ours with want_response; the far side answers with its own (at most every 3 min)
+            service->trySendPosition(num, true);
+            screen->showSimpleBanner("Position requested", 2000);
+        } else if (selected == ReqTelemetry) {
+            if (deviceTelemetryModule && deviceTelemetryModule->requestFrom(num))
+                screen->showSimpleBanner("Telemetry requested", 2000);
+            else
+                screen->showSimpleBanner("Telemetry unavailable", 2000);
+        } else if (selected == Trace) {
+            if (traceRouteModule)
+                traceRouteModule->startTraceRoute(num); // result shows, then stays on the map 15 min
+        } else if (selected == Ignore) {
+            auto node = nodeDB->getMeshNode(num);
+            if (!node)
+                return;
+            bool changed = false;
+            if (nodeInfoLiteIsIgnored(node)) {
+                nodeInfoLiteSetBit(node, NODEINFO_BITFIELD_IS_IGNORED_MASK, false);
+                changed = true;
+            } else if (nodeDB->setProtectedFlag(node, NODEINFO_BITFIELD_IS_IGNORED_MASK, true)) {
+                changed = true;
+            } else {
+                LOG_WARN(NodeDB::PROTECTED_CAP_WARN_FMT, "ignore", num, MAX_NUM_NODES - 2);
+            }
+            if (changed) {
+                nodeDB->notifyObservers(true);
+                nodeDB->saveToDisk();
+            }
+            screen->setFrames(graphics::Screen::FOCUS_PRESERVE);
+        } else {
+            menuHandler::menuQueue = menuHandler::ManageNodeMenu;
+            screen->runNow();
+        }
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+#endif
 
 void menuHandler::OnboardMessage()
 {
@@ -1233,11 +2058,15 @@ void menuHandler::messageViewModeMenu()
 
 void menuHandler::homeBaseMenu()
 {
-    enum optionsNumbers { Back, Mute, Backlight, Position, Preset, Freetext, Sleep, enumEnd };
+    enum optionsNumbers { Back, Mute, Backlight, Position, Preset, Freetext, Sleep, QuickSettings, enumEnd };
 
     static const char *optionsArray[enumEnd] = {"Back"};
     static int optionsEnumArray[enumEnd] = {Back};
     int options = 1;
+#ifdef LCDWIKI_EXTRAS
+    optionsArray[options] = "Quick Settings";
+    optionsEnumArray[options++] = QuickSettings;
+#endif
 
     if (moduleConfig.external_notification.enabled && externalNotificationModule &&
         config.device.buzzer_mode != meshtastic_Config_DeviceConfig_BuzzerMode_DISABLED) {
@@ -1271,6 +2100,13 @@ void menuHandler::homeBaseMenu()
     bannerOptions.optionsEnumPtr = optionsEnumArray;
     bannerOptions.optionsCount = options;
     bannerOptions.bannerCallback = [](int selected) -> void {
+#ifdef LCDWIKI_EXTRAS
+        if (selected == QuickSettings) {
+            menuHandler::menuQueue = menuHandler::QuickSettingsMenu;
+            screen->runNow();
+            return;
+        }
+#endif
         if (selected == Mute) {
             if (moduleConfig.external_notification.enabled && externalNotificationModule) {
                 externalNotificationModule->setMute(!externalNotificationModule->getMute());
@@ -1335,7 +2171,19 @@ void menuHandler::textMessageBaseMenu()
 
 void menuHandler::systemBaseMenu()
 {
-    enum optionsNumbers { Back, Notifications, ScreenOptions, Bluetooth, WiFiToggle, PowerMenu, Test, enumEnd };
+    enum optionsNumbers {
+        Back,
+        Notifications,
+        ScreenOptions,
+        Bluetooth,
+        WiFiToggle,
+        PowerMenu,
+        Test,
+        Settings,
+        SiteCheck,
+        BatteryInfo,
+        enumEnd
+    };
     static const char *optionsArray[enumEnd] = {"Back"};
     static int optionsEnumArray[enumEnd] = {Back};
     int options = 1;
@@ -1345,6 +2193,14 @@ void menuHandler::systemBaseMenu()
 
     optionsArray[options] = "Display Options";
     optionsEnumArray[options++] = ScreenOptions;
+#ifdef LCDWIKI_EXTRAS
+    optionsArray[options] = "Settings";
+    optionsEnumArray[options++] = Settings;
+    optionsArray[options] = "Site Check";
+    optionsEnumArray[options++] = SiteCheck;
+    optionsArray[options] = "Battery";
+    optionsEnumArray[options++] = BatteryInfo;
+#endif
 
     if (currentResolution == ScreenResolution::UltraLow) {
         optionsArray[options] = "Bluetooth";
@@ -1384,6 +2240,17 @@ void menuHandler::systemBaseMenu()
         } else if (selected == ScreenOptions) {
             menuHandler::menuQueue = menuHandler::ScreenOptionsMenu;
             screen->runNow();
+#ifdef LCDWIKI_EXTRAS
+        } else if (selected == SiteCheck) {
+            menuHandler::menuQueue = menuHandler::SiteCheckMenu;
+            screen->runNow();
+        } else if (selected == BatteryInfo) {
+            menuHandler::menuQueue = menuHandler::BatteryMenu;
+            screen->runNow();
+        } else if (selected == Settings) {
+            menuHandler::menuQueue = menuHandler::SettingsMenu;
+            screen->runNow();
+#endif
         } else if (selected == PowerMenu) {
             menuHandler::menuQueue = menuHandler::PowerMenu;
             screen->runNow();
@@ -1725,10 +2592,14 @@ void menuHandler::manageNodeMenu()
     if (!node) {
         return;
     }
-    enum optionsNumbers { Back, Favorite, Mute, TraceRoute, KeyVerification, Ignore, enumEnd };
+    enum optionsNumbers { Back, Favorite, Mute, TraceRoute, KeyVerification, Ignore, Details, enumEnd };
     static const char *optionsArray[enumEnd] = {"Back"};
     static int optionsEnumArray[enumEnd] = {Back};
     int options = 1;
+#ifdef LCDWIKI_EXTRAS
+    optionsArray[options] = "Details";
+    optionsEnumArray[options++] = Details;
+#endif
 
     if (nodeInfoLiteIsFavorite(node)) {
         optionsArray[options] = "Unfavorite";
@@ -1781,6 +2652,13 @@ void menuHandler::manageNodeMenu()
             screen->runNow();
             return;
         }
+#ifdef LCDWIKI_EXTRAS
+        if (selected == Details) {
+            menuQueue = NodeDetailMenu;
+            screen->runNow();
+            return;
+        }
+#endif
 
         if (selected == Favorite) {
             const auto *n = nodeDB->getMeshNode(menuHandler::pickedNodeNum);
@@ -2381,7 +3259,7 @@ void menuHandler::BrightnessPickerMenu()
 #if defined(HELTEC_MESH_NODE_T114) || defined(HELTEC_VISION_MASTER_T190)
             // For HELTEC devices, use analogWrite to control backlight
             analogWrite(VTFT_LEDA, uiconfig.screen_brightness);
-#elif defined(ST7789_CS) || defined(ST7796_CS)
+#elif defined(ST7789_CS) || defined(ST7796_CS) || defined(TFT_BL_LGFX_PWM)
             static_cast<TFTDisplay *>(screen->getDisplayDevice())->setDisplayBrightness(uiconfig.screen_brightness);
 #elif defined(USE_OLED) || defined(USE_SSD1306) || defined(USE_SH1106) || defined(USE_SH1107)
             screen->getDisplayDevice()->setBrightness(uiconfig.screen_brightness);
@@ -2795,15 +3673,16 @@ void menuHandler::screenOptionsMenu()
 #if defined(T_DECK)
     // TDeck Doesn't seem to support brightness at all, at least not reliably
     bool hasSupportBrightness = false;
-#elif defined(ST7789_CS) || defined(USE_OLED) || defined(USE_SSD1306) || defined(USE_SH1106) || defined(USE_SH1107)
+#elif defined(ST7789_CS) || defined(TFT_BL_LGFX_PWM) || defined(USE_OLED) || defined(USE_SSD1306) || defined(USE_SH1106) ||    \
+    defined(USE_SH1107)
     bool hasSupportBrightness = true;
 #else
     bool hasSupportBrightness = false;
 #endif
 
-    enum optionsNumbers { Back, Brightness, FrameToggles, DisplayUnits, MessageBubbles, Theme };
-    static const char *optionsArray[7] = {"Back"};
-    static int optionsEnumArray[7] = {Back};
+    enum optionsNumbers { Back, Brightness, FrameToggles, DisplayUnits, MessageBubbles, Theme, InvertColors, Orientation };
+    static const char *optionsArray[9] = {"Back"};
+    static int optionsEnumArray[9] = {Back};
     int options = 1;
 
     // Only show brightness for B&W displays
@@ -2824,6 +3703,18 @@ void menuHandler::screenOptionsMenu()
 #if GRAPHICS_TFT_COLORING_ENABLED
     optionsArray[options] = "Theme";
     optionsEnumArray[options++] = Theme;
+#endif
+
+#ifdef LCDWIKI_PANEL_INVERT_TOGGLE
+    // Panel-level inversion (the controller's INVON/INVOFF), not config.display.displaymode -
+    // that one only drives the monochrome header bitmap and is inert on a colour TFT.
+    optionsArray[options] = TFTDisplay::getDisplayInverted() ? "Invert Colors: On" : "Invert Colors: Off";
+    optionsEnumArray[options++] = InvertColors;
+#endif
+
+#ifdef SCREEN_ROTATE_RUNTIME
+    optionsArray[options] = config.display.flip_screen ? "Orientation: Landscape" : "Orientation: Portrait";
+    optionsEnumArray[options++] = Orientation;
 #endif
 
     BannerOverlayOptions bannerOptions;
@@ -2847,6 +3738,20 @@ void menuHandler::screenOptionsMenu()
         } else if (selected == Theme) {
             menuHandler::menuQueue = menuHandler::ThemeMenu;
             screen->runNow();
+#ifdef LCDWIKI_PANEL_INVERT_TOGGLE
+        } else if (selected == InvertColors) {
+            // Flips the panel controller itself and persists to NVS; no reboot, no config
+            // write. Reopen so the label reflects the new state.
+            static_cast<TFTDisplay *>(screen->getDisplayDevice())
+                ->setDisplayInverted(!TFTDisplay::getDisplayInverted());
+            menuHandler::menuQueue = menuHandler::ScreenOptionsMenu;
+            screen->runNow();
+#endif
+#ifdef SCREEN_ROTATE_RUNTIME
+        } else if (selected == Orientation) {
+            menuHandler::menuQueue = menuHandler::OrientationPicker;
+            screen->runNow();
+#endif
         } else {
             menuQueue = SystemBaseMenu;
             screen->runNow();
@@ -2854,6 +3759,43 @@ void menuHandler::screenOptionsMenu()
     };
     screen->showOverlayBanner(bannerOptions);
 }
+
+#ifdef SCREEN_ROTATE_RUNTIME
+void menuHandler::orientationPickerMenu()
+{
+    static const char *optionsArray[] = {"Back", "Portrait", "Landscape"};
+
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Orientation";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 3;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == 0) {
+            menuHandler::menuQueue = menuHandler::ScreenOptionsMenu;
+            screen->runNow();
+            return;
+        }
+
+        const bool wantLandscape = (selected == 2);
+        if (wantLandscape == (bool)config.display.flip_screen) {
+            menuHandler::menuQueue = menuHandler::ScreenOptionsMenu; // no change
+            screen->runNow();
+            return;
+        }
+
+        config.display.flip_screen = wantLandscape;
+        service->reloadConfig(SEGMENT_CONFIG);
+
+        // A reboot is required either way: TFTDisplay sizes linePixelBuffer and
+        // repaintChunkBuffer from displayWidth in init(), so the canvas width cannot
+        // change underneath a running UI. Touch calibration is stored per orientation
+        // (cal_pt / cal_ls), so the first switch to a given side runs the 4-point tap
+        // automatically and later switches reuse it.
+        rebootAtMsec = (millis() + DEFAULT_REBOOT_SECONDS * 1000);
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+#endif
 
 void menuHandler::powerMenu()
 {
@@ -3060,17 +4002,31 @@ void menuHandler::frameTogglesMenu()
             menuHandler::menuQueue = menuHandler::FrameToggles;
             screen->runNow();
         } else if (selected == show_env_telemetry) {
-            moduleConfig.telemetry.environment_screen_enabled = !moduleConfig.telemetry.environment_screen_enabled;
-            menuHandler::menuQueue = menuHandler::FrameToggles;
-            screen->runNow();
+            // The telemetry module is built once in setupModules() (and on the LCDWIKI boards only
+            // when a radio is off), so flipping the screen flag alone does nothing until reboot and
+            // was never even saved. Enable the whole subsystem - has_telemetry, the measurement flag
+            // so the sensor is actually read, and the screen flag so the frame shows - then persist
+            // and reboot. Turning off clears both flags so the module unloads and frees its heap.
+            const bool on = !moduleConfig.telemetry.environment_screen_enabled;
+            if (on)
+                moduleConfig.has_telemetry = true;
+            moduleConfig.telemetry.environment_measurement_enabled = on;
+            moduleConfig.telemetry.environment_screen_enabled = on;
+            saveAndReboot(on ? "Env telemetry on:\nrebooting" : "Env telemetry off:\nrebooting");
         } else if (selected == show_aq_telemetry) {
-            moduleConfig.telemetry.air_quality_screen_enabled = !moduleConfig.telemetry.air_quality_screen_enabled;
-            menuHandler::menuQueue = menuHandler::FrameToggles;
-            screen->runNow();
+            const bool on = !moduleConfig.telemetry.air_quality_screen_enabled;
+            if (on)
+                moduleConfig.has_telemetry = true;
+            moduleConfig.telemetry.air_quality_enabled = on;
+            moduleConfig.telemetry.air_quality_screen_enabled = on;
+            saveAndReboot(on ? "Air quality on:\nrebooting" : "Air quality off:\nrebooting");
         } else if (selected == show_power) {
-            moduleConfig.telemetry.power_screen_enabled = !moduleConfig.telemetry.power_screen_enabled;
-            menuHandler::menuQueue = menuHandler::FrameToggles;
-            screen->runNow();
+            const bool on = !moduleConfig.telemetry.power_screen_enabled;
+            if (on)
+                moduleConfig.has_telemetry = true;
+            moduleConfig.telemetry.power_measurement_enabled = on;
+            moduleConfig.telemetry.power_screen_enabled = on;
+            saveAndReboot(on ? "Power telemetry on:\nrebooting" : "Power telemetry off:\nrebooting");
         }
     };
     screen->showOverlayBanner(bannerOptions);
@@ -3243,6 +4199,60 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
     case TXEnabledMenu:
         txEnabledMenu();
         break;
+#ifdef RADIO_TUNING_MENU
+    case RadioTuningMenu:
+        radioTuningMenu();
+        break;
+    case TcxoDelayPicker:
+        tcxoDelayPicker();
+        break;
+    case AgcModePicker:
+        agcModePicker();
+        break;
+    case RxModePicker:
+        rxModePicker();
+        break;
+    case RadioDiagMenu:
+        radioDiagMenu();
+        break;
+#endif
+#ifdef SPECTRUM_ANALYZER
+    case SpectrumConfirm:
+        spectrumConfirmMenu();
+        break;
+#endif
+#ifdef LCDWIKI_EXTRAS
+    case QuickSettingsMenu:
+        quickSettingsMenu();
+        break;
+    case TxPowerPicker:
+        txPowerPicker();
+        break;
+    case HopLimitPicker:
+        hopLimitPicker();
+        break;
+    case SettingsMenu:
+        settingsMenu();
+        break;
+    case NodeDetailMenu:
+        nodeDetailMenu();
+        break;
+    case NodeModeMenu:
+        nodeModeMenu();
+        break;
+    case RouterFixedMenu:
+        routerFixedMenu();
+        break;
+    case RestoreConfirmMenu:
+        restoreConfirmMenu();
+        break;
+    case SiteCheckMenu:
+        siteCheckMenu();
+        break;
+    case BatteryMenu:
+        batteryMenu();
+        break;
+#endif
     case FrequencySlot:
         FrequencySlotPicker();
         break;
@@ -3302,6 +4312,11 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
     case BrightnessPicker:
         BrightnessPickerMenu();
         break;
+#ifdef SCREEN_ROTATE_RUNTIME
+    case OrientationPicker:
+        orientationPickerMenu();
+        break;
+#endif
     case NodeNameLengthMenu:
         nodeNameLengthMenu();
         break;
