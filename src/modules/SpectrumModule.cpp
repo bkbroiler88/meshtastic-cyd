@@ -410,28 +410,33 @@ void SpectrumModule::openOptions()
     b.optionsArrayPtr = options;
     b.optionsEnumPtr = optionEnums;
     b.optionsCount = n;
-    b.bannerCallback = [this](int selected) {
+    // Upstream #12026 made bannerCallback a plain void(*)(int), so this cannot capture - reach the
+    // singleton through the global pointer, as MenuHandler's own banner callbacks do.
+    b.bannerCallback = [](int selected) {
+        SpectrumModule *m = spectrumModule;
+        if (!m)
+            return;
         switch (selected) {
         case ViewToggle:
-            view = (view == View::Spectrum) ? View::Waterfall : View::Spectrum;
+            m->view = (m->view == View::Spectrum) ? View::Waterfall : View::Spectrum;
             break;
         case SpanToggle:
-            setSpan(nBins == BINS); // zoom in around the cursor, or back out to the full band
+            m->setSpan(m->nBins == BINS); // zoom in around the cursor, or back out to the full band
             break;
         case SmoothToggle:
-            smooth = !smooth;
+            m->smooth = !m->smooth;
             break;
         case PeakToggle:
-            peakHold = !peakHold;
+            m->peakHold = !m->peakHold;
             break;
         case ClearPeaks:
-            memset(peak, DBM_BOTTOM, sizeof(peak));
+            memset(m->peak, DBM_BOTTOM, sizeof(m->peak));
             break;
         case TestTx:
-            pendingTestMenu = true; // opened from runOnce once this banner has closed
+            m->pendingTestMenu = true; // opened from runOnce once this banner has closed
             break;
         case Exit:
-            stop();
+            m->stop();
             break;
         default:
             break;
@@ -455,9 +460,10 @@ void SpectrumModule::openTestTxMenu()
     b.message = "Test Transmit";
     b.optionsArrayPtr = options;
     b.optionsCount = 4;
-    b.bannerCallback = [this](int selected) {
-        if (selected >= 1 && selected <= 3)
-            beginTestTx(levels[selected]);
+    // Non-capturing per upstream #12026; levels[] has static storage so the lambda can read it.
+    b.bannerCallback = [](int selected) {
+        if (spectrumModule && selected >= 1 && selected <= 3)
+            spectrumModule->beginTestTx(levels[selected]);
     };
     bannerOpen = true;
 #if SPECTRUM_DIRECT
