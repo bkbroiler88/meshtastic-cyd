@@ -1341,23 +1341,20 @@ void menuHandler::FrequencySlotPicker()
 
     enum ReplyOptions : int { Back = -1 };
     constexpr int MAX_CHANNEL_OPTIONS = 202;
-    static const char *optionsArray[MAX_CHANNEL_OPTIONS];
-    static int optionsEnumArray[MAX_CHANNEL_OPTIONS];
-    static char channelText[MAX_CHANNEL_OPTIONS - 1][12];
-    int options = 0;
-    optionsArray[options] = "Back";
-    optionsEnumArray[options++] = Back;
-    optionsArray[options] = "Slot 0 (Auto)";
-    optionsEnumArray[options++] = 0;
+
+    // Region is required to know how many channels exist; bail before allocating anything.
+    if (!myRegion) {
+        LOG_WARN("Region not set, can't calc channel count");
+        return;
+    }
 
     // Calculate number of channels (copied from RadioInterface::applyModemConfig())
-
     meshtastic_Config_LoRaConfig &loraConfig = config.lora;
     double bw = loraConfig.use_preset ? modemPresetToBwKHz(loraConfig.modem_preset, myRegion->wideLora)
                                       : bwCodeToKHz(loraConfig.bandwidth);
 
     uint32_t numChannels = 0;
-    if (myRegion) {
+    {
         // Match RadioInterface::applyModemConfig(): include padding, add spacing in numerator, and use round()
         const double spacing = myRegion->profile->spacing;
         const double padding = myRegion->profile->padding;
@@ -1369,16 +1366,37 @@ void menuHandler::FrequencySlotPicker()
         } else {
             LOG_WARN("Invalid region config: non-positive channel spacing/width");
         }
-    } else {
-        LOG_WARN("Region not set, can't calc channel count");
-        return;
     }
 
     if (numChannels > (uint32_t)(MAX_CHANNEL_OPTIONS - 2))
         numChannels = (uint32_t)(MAX_CHANNEL_OPTIONS - 2);
 
+    // Heap-allocate the option buffers so this menu costs nothing in .bss when closed. One combined block:
+    //   [ const char* optionsArray[n] | int optionsEnumArray[n] | char channelText[numChannels][12] ]
+    // sized to the actual channel count (not the 202 worst case). Ownership passes to NotificationRenderer
+    // via bannerOptions.optionsHeapOwned; it frees the block from resetBanner() when the banner is dismissed.
+    const int n = (int)numChannels + 2; // Back + "Slot 0 (Auto)" + one per channel
+    const size_t ptrsBytes = (size_t)n * sizeof(const char *);
+    const size_t enumsBytes = (size_t)n * sizeof(int);
+    const size_t textBytes = (size_t)numChannels * 12;
+    uint8_t *blk = (uint8_t *)malloc(ptrsBytes + enumsBytes + textBytes);
+    if (!blk) {
+        LOG_ERROR("FrequencySlotPicker: OOM allocating %u option bytes", (unsigned)(ptrsBytes + enumsBytes + textBytes));
+        return;
+    }
+    // ptrsBytes and enumsBytes are both multiples of 4, so each sub-array stays naturally aligned.
+    const char **optionsArray = reinterpret_cast<const char **>(blk);
+    int *optionsEnumArray = reinterpret_cast<int *>(blk + ptrsBytes);
+    char(*channelText)[12] = reinterpret_cast<char(*)[12]>(blk + ptrsBytes + enumsBytes);
+
+    int options = 0;
+    optionsArray[options] = "Back";
+    optionsEnumArray[options++] = Back;
+    optionsArray[options] = "Slot 0 (Auto)";
+    optionsEnumArray[options++] = 0;
+
     for (uint32_t ch = 1; ch <= numChannels; ch++) {
-        snprintf(channelText[ch - 1], sizeof(channelText[ch - 1]), "Slot %lu", (unsigned long)ch);
+        snprintf(channelText[ch - 1], 12, "Slot %lu", (unsigned long)ch);
         optionsArray[options] = channelText[ch - 1];
         optionsEnumArray[options++] = (int)ch;
     }
@@ -1388,6 +1406,7 @@ void menuHandler::FrequencySlotPicker()
     bannerOptions.optionsArrayPtr = optionsArray;
     bannerOptions.optionsEnumPtr = optionsEnumArray;
     bannerOptions.optionsCount = options;
+    bannerOptions.optionsHeapOwned = blk;
 
     // Start highlight on current channel if possible, otherwise on "1"
     int initial = (int)config.lora.channel_num + 1;

@@ -331,6 +331,13 @@ void Screen::showOverlayBanner(const BannerOverlayOptions &banner_overlay_option
     NotificationRenderer::alertBannerMessage[255] = '\0'; // Ensure null termination
     NotificationRenderer::alertBannerUntil =
         (banner_overlay_options.durationMs == 0) ? 0 : Time::timerEndsAtMillis(banner_overlay_options.durationMs);
+    // Adopt any heap block backing this banner's option list, freeing a prior one first so replacing
+    // one options banner with another (menu-to-menu) can't leak. resetBanner() frees it on dismiss.
+    if (NotificationRenderer::optionsHeapBuf &&
+        NotificationRenderer::optionsHeapBuf != banner_overlay_options.optionsHeapOwned) {
+        free(NotificationRenderer::optionsHeapBuf);
+    }
+    NotificationRenderer::optionsHeapBuf = banner_overlay_options.optionsHeapOwned;
     NotificationRenderer::optionsArrayPtr = banner_overlay_options.optionsArrayPtr;
     NotificationRenderer::optionsEnumPtr = banner_overlay_options.optionsEnumPtr;
     NotificationRenderer::alertBannerOptions = banner_overlay_options.optionsCount;

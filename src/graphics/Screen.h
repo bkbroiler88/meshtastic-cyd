@@ -39,6 +39,10 @@ struct BannerOverlayOptions {
     const char **optionsArrayPtr = nullptr;
     const int *optionsEnumPtr = nullptr;
     uint8_t optionsCount = 0;
+    // Optional: a single heap block the caller allocated to back optionsArrayPtr/optionsEnumPtr (and any
+    // strings they point at). Ownership transfers to NotificationRenderer, which frees it from resetBanner()
+    // when the banner is dismissed. Lets a menu with a large option list cost zero .bss when closed.
+    void *optionsHeapOwned = nullptr;
     // Plain function pointer (captureless lambdas convert); only one banner is live, so keep any state in statics.
     void (*bannerCallback)(int) = nullptr;
     int8_t InitialSelected = 0;

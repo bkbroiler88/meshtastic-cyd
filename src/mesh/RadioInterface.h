@@ -16,7 +16,12 @@
 // Forward decl to avoid a direct include of generated config headers / full LoRaConfig definition in this widely-included file.
 typedef struct _meshtastic_Config_LoRaConfig meshtastic_Config_LoRaConfig;
 
+#ifndef MAX_TX_QUEUE
 #define MAX_TX_QUEUE 16 // max number of packets which can be waiting for transmission
+#endif
+// A variant may lower MAX_TX_QUEUE (e.g. -DMAX_TX_QUEUE=8) to reclaim static packet-pool .bss:
+// the live pool is MAX_PACKETS_STATIC = ... + 2*MAX_TX_QUEUE + ... slots (Router.cpp), each a
+// ~435 B MeshPacket, so each queue slot dropped frees ~2 packets' worth of BSS.
 
 #define MAX_LORA_PAYLOAD_LEN 255 // max length of 255 per Semtech's datasheets on SX12xx
 #define MESHTASTIC_HEADER_LENGTH 16

@@ -22,6 +22,7 @@ class NotificationRenderer
     static uint32_t alertBannerUntil; // 0 is a special case meaning forever
     static const char **optionsArrayPtr;
     static const int *optionsEnumPtr;
+    static void *optionsHeapBuf; // heap block backing the two ptrs above, owned here; freed in resetBanner()
     static uint8_t alertBannerOptions; // last x lines are selectable options
     static std::function<void(int)> alertBannerCallback;
     static uint32_t numDigits;

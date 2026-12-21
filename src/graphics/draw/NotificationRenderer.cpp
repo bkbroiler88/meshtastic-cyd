@@ -50,6 +50,7 @@ uint32_t NotificationRenderer::alertBannerUntil = 0;  // 0 is a special case mea
 uint8_t NotificationRenderer::alertBannerOptions = 0; // last x lines are selectable options
 const char **NotificationRenderer::optionsArrayPtr = nullptr;
 const int *NotificationRenderer::optionsEnumPtr = nullptr;
+void *NotificationRenderer::optionsHeapBuf = nullptr;
 std::function<void(int)> NotificationRenderer::alertBannerCallback = NULL;
 bool NotificationRenderer::pauseBanner = false;
 notificationTypeEnum NotificationRenderer::current_notification_type = notificationTypeEnum::none;
@@ -216,6 +217,10 @@ void NotificationRenderer::resetBanner()
     alertBannerOptions = 0; // last x lines are selectable options
     optionsArrayPtr = nullptr;
     optionsEnumPtr = nullptr;
+    if (optionsHeapBuf) { // free any heap block a menu handed us to back the option list
+        free(optionsHeapBuf);
+        optionsHeapBuf = nullptr;
+    }
     alertBannerCallback = NULL;
     pauseBanner = false;
     numDigits = 0;
