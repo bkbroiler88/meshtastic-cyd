@@ -69,13 +69,31 @@ the Meshtastic phone app over Bluetooth.
 The display and touchscreen are already on the board. These are the wires you
 add for the radio:
 
+> ### ⚠️ Wire the reset (NRST) line — the v1 board does not break it out
+>
+> The E22's **NRST (reset)** pad, **pin 15**, must be wired to the MCU by hand.
+> The **v1 carrier board does not expose it**, so you have to add this fly-wire
+> yourself. Without it the radio runs fine until it locks up after a long idle,
+> then **cannot recover without pulling power** — the firmware's reset-based
+> recovery has no reset line to pull.
+>
+> - **2.8" build → GPIO22**  •  **3.5" build → GPIO25**  (this is `P_LORA_RESET`)
+> - This is a **separate wire** from the DIO2↔TXEN RF-switch jumper.
+>
+> **Orientation:** the diagram is a **top view** (component side up). Hold the
+> module with the **IPX / U.FL antenna connector at the bottom-left** — then
+> NRST (pin 15) is the **4th pad down on the left edge**, between BUSY (14) and
+> MISO (16).
+>
+> ![E22-900M30S reset (NRST) wiring, top view: NRST is pin 15 on the left edge, 4th pad down, between BUSY and MISO; IPX/U.FL connector at bottom-left; wire to GPIO22 on the 2.8", GPIO25 on the 3.5"](img/e22-reset-wiring.svg)
+
 | E22-900M30S | GPIO-CYD | |
 |---|---|---|
 | SCK | 18 | shared with the microSD slot |
 | MISO | 19 | shared |
 | MOSI | 23 | shared |
 | NSS | 27 | |
-| NRST | 22 | |
+| NRST | 22 | **fly-wire — not broken out on the v1 board** (3.5" build: GPIO25) |
 | DIO1 | 35 | |
 | BUSY | 17 | |
 | RXEN | 4 | |

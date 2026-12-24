@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="600" viewBox="0 0 960 600" font-family="Segoe UI, Arial, sans-serif">
+<rect width="960" height="600" fill="#ffffff"/>
+<text x="480.0" y="40" text-anchor="middle" font-size="23" font-weight="700" fill="#111">E22-900M30S — Reset (NRST) wiring · TOP VIEW</text>
+<text x="480.0" y="64" text-anchor="middle" font-size="13.5" fill="#555">Component side, looking down · IPX / U.FL antenna connector at the bottom-left · pads per Ebyte manual v1.5</text>
+<rect x="400" y="95" width="160" height="357" rx="10" fill="#e9edf2" stroke="#9aa6b2" stroke-width="2"/>
+<text x="480.0" y="250" text-anchor="middle" font-size="15" font-weight="700" fill="#444">E22-</text>
+<text x="480.0" y="270" text-anchor="middle" font-size="15" font-weight="700" fill="#444">900M30S</text>
+<text x="480.0" y="290" text-anchor="middle" font-size="11" fill="#777">(SX1262)</text>
+<rect x="408" y="408" width="62" height="36" rx="4" fill="#cfd8e3" stroke="#6b7684" stroke-width="1.5"/>
+<circle cx="439.0" cy="422.0" r="7" fill="none" stroke="#6b7684" stroke-width="2"/>
+<text x="439.0" y="440" text-anchor="middle" font-size="9.5" font-weight="700" fill="#44505c">IPX / U.FL</text>
+<rect x="380" y="100.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="390.0" y="114" text-anchor="middle" font-size="10" font-weight="700" fill="#222">12</text>
+<text x="372" y="114" text-anchor="end" font-size="13" font-weight="400" fill="#333">GND</text>
+<rect x="380" y="128.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="390.0" y="142" text-anchor="middle" font-size="10" font-weight="700" fill="#222">13</text>
+<text x="372" y="142" text-anchor="end" font-size="13" font-weight="400" fill="#333">DIO1</text>
+<rect x="380" y="156.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="390.0" y="170" text-anchor="middle" font-size="10" font-weight="700" fill="#222">14</text>
+<text x="372" y="170" text-anchor="end" font-size="13" font-weight="400" fill="#333">BUSY</text>
+<rect x="380" y="184.0" width="20" height="20" rx="3" fill="#d7263d" stroke="#7a1420" stroke-width="2"/>
+<text x="390.0" y="198" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">15</text>
+<text x="372" y="198" text-anchor="end" font-size="13" font-weight="700" fill="#d7263d">NRST</text>
+<rect x="380" y="212.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="390.0" y="226" text-anchor="middle" font-size="10" font-weight="700" fill="#222">16</text>
+<text x="372" y="226" text-anchor="end" font-size="13" font-weight="400" fill="#333">MISO</text>
+<rect x="380" y="240.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="390.0" y="254" text-anchor="middle" font-size="10" font-weight="700" fill="#222">17</text>
+<text x="372" y="254" text-anchor="end" font-size="13" font-weight="400" fill="#333">MOSI</text>
+<rect x="380" y="268.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="390.0" y="282" text-anchor="middle" font-size="10" font-weight="700" fill="#222">18</text>
+<text x="372" y="282" text-anchor="end" font-size="13" font-weight="400" fill="#333">SCK</text>
+<rect x="380" y="296.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="390.0" y="310" text-anchor="middle" font-size="10" font-weight="700" fill="#222">19</text>
+<text x="372" y="310" text-anchor="end" font-size="13" font-weight="400" fill="#333">NSS</text>
+<rect x="380" y="362.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="390.0" y="376" text-anchor="middle" font-size="10" font-weight="700" fill="#222">20</text>
+<text x="372" y="376" text-anchor="end" font-size="13" font-weight="400" fill="#333">GND</text>
+<rect x="380" y="390.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="390.0" y="404" text-anchor="middle" font-size="10" font-weight="700" fill="#222">21</text>
+<text x="372" y="404" text-anchor="end" font-size="13" font-weight="400" fill="#333">ANT</text>
+<rect x="380" y="418.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="390.0" y="432" text-anchor="middle" font-size="10" font-weight="700" fill="#222">22</text>
+<text x="372" y="432" text-anchor="end" font-size="13" font-weight="400" fill="#333">GND</text>
+<rect x="560" y="100.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="570.0" y="114" text-anchor="middle" font-size="10" font-weight="700" fill="#222">11</text>
+<text x="588" y="114" text-anchor="start" font-size="13" font-weight="400" fill="#333">GND</text>
+<rect x="560" y="128.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="570.0" y="142" text-anchor="middle" font-size="10" font-weight="700" fill="#222">10</text>
+<text x="588" y="142" text-anchor="start" font-size="13" font-weight="400" fill="#333">VCC</text>
+<rect x="560" y="156.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="570.0" y="170" text-anchor="middle" font-size="10" font-weight="700" fill="#222">9</text>
+<text x="588" y="170" text-anchor="start" font-size="13" font-weight="400" fill="#333">VCC</text>
+<rect x="560" y="184.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="570.0" y="198" text-anchor="middle" font-size="10" font-weight="700" fill="#222">8</text>
+<text x="588" y="198" text-anchor="start" font-size="13" font-weight="400" fill="#333">DIO2</text>
+<rect x="560" y="212.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="570.0" y="226" text-anchor="middle" font-size="10" font-weight="700" fill="#222">7</text>
+<text x="588" y="226" text-anchor="start" font-size="13" font-weight="400" fill="#333">TXEN</text>
+<rect x="560" y="240.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="570.0" y="254" text-anchor="middle" font-size="10" font-weight="700" fill="#222">6</text>
+<text x="588" y="254" text-anchor="start" font-size="13" font-weight="400" fill="#333">RXEN</text>
+<rect x="560" y="268.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="570.0" y="282" text-anchor="middle" font-size="10" font-weight="700" fill="#222">5</text>
+<text x="588" y="282" text-anchor="start" font-size="13" font-weight="400" fill="#333">GND</text>
+<rect x="560" y="296.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="570.0" y="310" text-anchor="middle" font-size="10" font-weight="700" fill="#222">4</text>
+<text x="588" y="310" text-anchor="start" font-size="13" font-weight="400" fill="#333">GND</text>
+<rect x="560" y="362.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="570.0" y="376" text-anchor="middle" font-size="10" font-weight="700" fill="#222">3</text>
+<text x="588" y="376" text-anchor="start" font-size="13" font-weight="400" fill="#333">GND</text>
+<rect x="560" y="390.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="570.0" y="404" text-anchor="middle" font-size="10" font-weight="700" fill="#222">2</text>
+<text x="588" y="404" text-anchor="start" font-size="13" font-weight="400" fill="#333">GND</text>
+<rect x="560" y="418.0" width="20" height="20" rx="3" fill="#c7d0da" stroke="#8a94a0" stroke-width="1"/>
+<text x="570.0" y="432" text-anchor="middle" font-size="10" font-weight="700" fill="#222">1</text>
+<text x="588" y="432" text-anchor="start" font-size="13" font-weight="400" fill="#333">GND</text>
+<rect x="18" y="124" width="232" height="148" rx="8" fill="#fff0f2" stroke="#d7263d" stroke-width="2"/>
+<text x="32" y="148" font-size="15" font-weight="700" fill="#d7263d">NRST — pin 15 (active LOW)</text>
+<text x="32" y="170" font-size="12" fill="#333">4th pad down on the LEFT edge,</text>
+<text x="32" y="187" font-size="12" fill="#333">between BUSY (14) and MISO (16).</text>
+<text x="32" y="212" font-size="12.5" fill="#333">Wire this pad to the MCU reset GPIO:</text>
+<text x="40" y="232" font-size="13" font-weight="700" fill="#111">• 2.8" build → GPIO22</text>
+<text x="40" y="251" font-size="13" font-weight="700" fill="#111">• 3.5" build → GPIO25</text>
+<text x="32" y="270" font-size="10.5" fill="#666">(= P_LORA_RESET in the variant config)</text>
+<line x1="250" y1="194" x2="330" y2="194" stroke="#d7263d" stroke-width="2.5"/>
+<polygon points="330,194 320,188 320,200" fill="#d7263d"/>
+<rect x="690" y="108" width="252" height="142" rx="8" fill="#eef4ff" stroke="#3b6ea5" stroke-width="1.8"/>
+<text x="704" y="134" font-size="14" font-weight="700" fill="#28567f">ORIENTATION</text>
+<text x="704" y="158" font-size="12.5" fill="#333">Top view — component side, looking</text>
+<text x="704" y="176" font-size="12.5" fill="#333">down at the module.</text>
+<text x="704" y="200" font-size="12.5" fill="#333">Hold it with the <tspan font-weight="700">IPX / U.FL</tspan></text>
+<text x="704" y="218" font-size="12.5" fill="#333">connector at the <tspan font-weight="700">bottom-left</tspan>.</text>
+<text x="704" y="242" font-size="12.5" fill="#333">All SPI/control pins are the left edge.</text>
+<rect x="20" y="498" width="920" height="48" rx="8" fill="#fff8e1" stroke="#e0a800" stroke-width="1.5"/>
+<text x="34" y="519" font-size="13" font-weight="700" fill="#8a6d00">⚠  The v1 carrier board does NOT break out NRST — add a fly-wire from pin 15 (left edge) to the GPIO above.</text>
+<text x="34" y="538" font-size="12" fill="#8a6d00">Separate wire from the DIO2↔TXEN RF-switch jumper. Without it the radio cannot be hardware-reset to recover from a lock-up.</text>
+</svg>
