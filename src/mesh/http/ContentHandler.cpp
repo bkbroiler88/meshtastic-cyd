@@ -66,8 +66,16 @@ char const *contentTypes[][2] = {{".txt", "text/plain"},     {".html", "text/htm
 
 // const char *certificate = NULL; // change this as needed, leave as is for no TLS check (yolo security)
 
-// Our API to handle messages to and from the radio.
-HttpAPI webAPI;
+// Our API to handle messages to and from the radio. Heap-allocated on first HTTP request
+// rather than a resident global, so the ~2 KB HttpAPI/PhoneAPI state costs nothing in .bss
+// when the web UI is never used (e.g. WiFi disabled). file-local: nothing else references it.
+static HttpAPI *webAPIPtr = nullptr;
+static HttpAPI &webAPI()
+{
+    if (!webAPIPtr)
+        webAPIPtr = new HttpAPI();
+    return *webAPIPtr;
+}
 
 void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
 {
@@ -208,19 +216,19 @@ void handleAPIv1FromRadio(HTTPRequest *req, HTTPResponse *res)
         //   to us at this point in time.
         if (valueAll == "true") {
             while (len) {
-                len = webAPI.getFromRadio(txBuf);
+                len = webAPI().getFromRadio(txBuf);
                 res->write(txBuf, len);
             }
 
             // Otherwise, just return one protobuf
         } else {
-            len = webAPI.getFromRadio(txBuf);
+            len = webAPI().getFromRadio(txBuf);
             res->write(txBuf, len);
         }
 
         // the param "all" was not specified. Return just one protobuf
     } else {
-        len = webAPI.getFromRadio(txBuf);
+        len = webAPI().getFromRadio(txBuf);
         res->write(txBuf, len);
     }
 
@@ -253,7 +261,7 @@ void handleAPIv1ToRadio(HTTPRequest *req, HTTPResponse *res)
     size_t s = req->readBytes(buffer, MAX_TO_FROM_RADIO_SIZE);
 
     LOG_DEBUG("Received %d bytes from PUT request", s);
-    webAPI.handleToRadio(buffer, s);
+    webAPI().handleToRadio(buffer, s);
 
     res->write(buffer, s);
     LOG_DEBUG("webAPI handleAPIv1ToRadio");

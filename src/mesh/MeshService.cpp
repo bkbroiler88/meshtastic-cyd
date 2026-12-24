@@ -65,7 +65,9 @@ static MemoryPool<meshtastic_MqttClientProxyMessage, MAX_MQTT_PROXY_MESSAGES> st
 #define MAX_QUEUE_STATUS 4
 static MemoryPool<meshtastic_QueueStatus, MAX_QUEUE_STATUS> staticQueueStatusPool;
 
-#define MAX_CLIENT_NOTIFICATIONS 4
+#ifndef MAX_CLIENT_NOTIFICATIONS
+#define MAX_CLIENT_NOTIFICATIONS 4 // ~496 B each in .bss; a variant may lower it (-DMAX_CLIENT_NOTIFICATIONS=2) to reclaim heap
+#endif
 static MemoryPool<meshtastic_ClientNotification, MAX_CLIENT_NOTIFICATIONS> staticClientNotificationPool;
 
 Allocator<meshtastic_MqttClientProxyMessage> &mqttClientProxyMessagePool = staticMqttClientProxyMessagePool;
