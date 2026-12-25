@@ -15,7 +15,7 @@ street names, and battery sensing.
 > [meshtastic/firmware](https://github.com/meshtastic/firmware).
 >
 > This branch holds only the ready-to-flash builds and the map generator. The
-> **full firmware source is on the [`lcdwiki-2.8.1`](../../tree/lcdwiki-2.8.1)
+> **full firmware source is on the [`lcdwiki-2.8.2`](../../tree/lcdwiki-2.8.2)
 > branch**, which is the Meshtastic tree with these boards' variants added.
 
 ## Flash it
@@ -30,7 +30,8 @@ Or use `esptool` from the command line, below.
 
 | Version | Built from |
 |---|---|
-| `2.8.1.9d8d166` | Current. CYD 2.8"/3.5" only: map packs (any number of areas in `/maps` on the SD card that join up, filled water/parks/woods, trails, railways, POIs, town/water names), zoom to 50 m, much faster map redraws. GPS works when wired receive-only. The Heltec V3 image (no map, no GPS) is a rebuild with no functional change. |
+| `2.8.2.70975bd` | **Current — 2.8" (ST7789) and 3.5" only.** Synced to upstream Meshtastic **2.8.2** (SX126x radio fixes). Reclaims ~14 KB of resident RAM on these BSS-tight boards, so connecting the phone after the node database loads no longer reboots the node (smaller BLE TX queue; the web-API and client-notification state are heap-allocated instead of always resident). The 3.5" is hardware-verified; the 2.8" ST7789 is built and bench-checked but not yet re-verified on hardware at 2.8.2. The ILI9341, Heltec V3 and Piglet images stay on `2.8.1.9d8d166` for now. |
+| `2.8.1.9d8d166` | CYD 2.8"/3.5" only: map packs (any number of areas in `/maps` on the SD card that join up, filled water/parks/woods, trails, railways, POIs, town/water names), zoom to 50 m, much faster map redraws. GPS works when wired receive-only. The Heltec V3 image (no map, no GPS) is a rebuild with no functional change. |
 | `2.8.1.267074e` | Adds the LCDWIKI 3.5" and a Heltec V3 build, on-device Quick Settings, Node Details, traceroute on the map, a spectrum analyzer + test transmitter (LoRa Actions → Spectrum), Radio Tuning, and upstream SX126x radio fixes. |
 | `2.8.1.1aae089` | Meshtastic 2.8.1 + this fork. |
 | `2.8.0.21d15f6` | previous release, kept for rollback |
@@ -54,7 +55,7 @@ image gives a garbled, mirrored or blank screen.
 pip install esptool
 esptool --chip esp32 --port COM3 --baud 460800 write-flash \
   --flash-mode dio --flash-freq 40m --flash-size 4MB \
-  0x0 bins/firmware-lcdwiki_2_8_e22_st7789-2.8.1.9d8d166.factory.bin
+  0x0 bins/firmware-lcdwiki_2_8_e22_st7789-2.8.2.70975bd.factory.bin
 ```
 
 Write it at `0x0`: these are complete images including the bootloader and
@@ -212,11 +213,12 @@ Known rough edges:
 
 ## Licence
 
-GPL-3.0, inherited from Meshtastic — see [LICENSE](LICENSE). The binaries here
-were built from commit `9d8d166` on the
-[`lcdwiki-2.8.1`](../../tree/lcdwiki-2.8.1) branch of this repository, which
-is the corresponding source (older images: `267074e` and `1aae089` on `lcdwiki-2.8.1`,
-`21d15f6` on `lcdwiki-2.8-e22`).
+GPL-3.0, inherited from Meshtastic — see [LICENSE](LICENSE). The **2.8.2**
+binaries (2.8" ST7789 and 3.5") were built from commit `70975bd` on the
+[`lcdwiki-2.8.2`](../../tree/lcdwiki-2.8.2) branch of this repository, which is
+their corresponding source. The `2.8.1.9d8d166` images were built from `9d8d166`
+on [`lcdwiki-2.8.1`](../../tree/lcdwiki-2.8.1) (older images: `267074e` and
+`1aae089` on `lcdwiki-2.8.1`, `21d15f6` on `lcdwiki-2.8-e22`).
 
 Map data from [OpenStreetMap](https://www.openstreetmap.org/copyright),
 © OpenStreetMap contributors, ODbL.
